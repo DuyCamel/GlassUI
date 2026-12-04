@@ -6,7 +6,16 @@
 
 import {
   ArrowLeft,
+  BatteryLow,
   Bluetooth,
+  Check,
+  Camera,
+  Plane,
+  RadioTower,
+  Speaker,
+  Sun,
+  Volume2,
+  VolumeX,
   ChevronRight,
   LayoutGrid,
   EthernetPort,
@@ -45,11 +54,14 @@ import { LiquidGlassToggle } from "./LiquidGlassToggle";
 import { PanelBackdrop, type BackdropState } from "./PanelBackdrop";
 import { Popover, openSettings } from "./ui";
 import { useI18n } from "../i18n";
+import { useHub } from "../engine/DataHub";
 import { patchSettings, useSettings } from "../lib/hooks";
-import { errorMessage, ipc, isExtraDock } from "../lib/ipc";
+import { errorMessage, ipc, isExtraDock, subscribe } from "../lib/ipc";
+import { useBrightnessWriter } from "../widgets/BrightnessWidget";
+import { setAudio, useAudio, VolumeSlider } from "../widgets/VolumeWidget";
 import { useRadios } from "../widgets/SystemWidgets";
-import { THEMES } from "../engine/ThemeEngine";
-import type { AppHit, BtDevice, WifiNetwork } from "../types/winglass";
+import { resolveTheme, taskbarAppearanceForTheme } from "../engine/ThemeEngine";
+import type { AppEntry, AppHit, BrightnessDisplay, BrowserProfile, BtDevice, WifiNetwork } from "../types/winglass";
 
 /** Icons share one stroke weight across the button and the menu. */
 const STROKE = 1.75;
@@ -413,6 +425,129 @@ function BluetoothView({ radioOn, onBack, openPage }: { radioOn: boolean | null;
   );
 }
 
+function QuickSliders() {
+  const { t } = useI18n();
+  const audio = useAudio();
+  const [displays, setDisplays] = useState<BrightnessDisplay[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [pendingVolume, setPendingVolume] = useState<number | null>(null);
+  const [devicesOpen, setDevicesOpen] = useState(false);
+  const [deviceBusy, setDeviceBusy] = useState(false);
+  const volumeQueue = useRef<{ busy: boolean; next: number | null }>({ busy: false, next: null });
+  const volume = pendingVolume ?? audio.volume;
+  const currentVolume = useRef(volume);
+  currentVolume.current = volume;
+  const localBrightness = useRef(Number.NEGATIVE_INFINITY);
+
+  useEffect(() => {
+    let alive = true;
+    const load = () => void ipc.getBrightness().then((list) => {
+      if (alive && performance.now() - localBrightness.current > 800) setDisplays(list);
+    }).catch((e) => alive && setError(errorMessage(e)));
+    load();
+    const timer = window.setInterval(load, 30_000);
+    const off = subscribe("brightness:changed", (percent) => {
+      if (performance.now() - localBrightness.current < 800) return;
+      setDisplays((list) => list?.map((display) => display.internal ? { ...display, percent } : display) ?? list);
+    });
+    return () => { alive = false; window.clearInterval(timer); off(); };
+  }, []);
+
+  const onBrightness = useCallback((display: BrightnessDisplay) => {
+    setDisplays((list) => list?.map((d) => d.id === display.id ? display : d) ?? list);
+    setError(null);
+  }, []);
+  const writeBrightness = useBrightnessWriter(onBrightness, setError);
+  const setBrightness = (id: string, value: number) => {
+    localBrightness.current = performance.now();
+    setDisplays((list) => list?.map((d) => d.id === id ? { ...d, percent: value } : d) ?? list);
+    writeBrightness(id, value);
+  };
+
+  const setVolume = (value: number) => {
+    if (!audio.available || deviceBusy) return;
+    const next = Math.max(0, Math.min(100, Math.round(value)));
+    currentVolume.current = next;
+    setPendingVolume(next);
+    const queue = volumeQueue.current;
+    queue.next = next;
+    if (queue.busy) return;
+    queue.busy = true;
+    void (async () => {
+      try {
+        while (queue.next !== null) {
+          const value = queue.next;
+          queue.next = null;
+          try {
+            const result = await ipc.audioSetVolume(value);
+            setAudio(result.muted && value > 0 ? await ipc.audioSetMute(false) : result);
+            setError(null);
+          } catch (e) {
+            setError(errorMessage(e));
+          }
+        }
+      } finally {
+        queue.busy = false;
+        setPendingVolume(null);
+      }
+    })();
+  };
+
+  const pickDevice = async (id: string) => {
+    if (deviceBusy || volumeQueue.current.busy || id === audio.deviceId) return;
+    setDeviceBusy(true);
+    try { setAudio(await ipc.audioSetDevice(id)); setError(null); }
+    catch (e) { setError(errorMessage(e)); }
+    finally { setDeviceBusy(false); }
+  };
+
+  return (
+    <div data-testid="sysmenu-sliders" className="mt-2 flex flex-col gap-2.5 rounded-xl px-2.5 py-2" style={{ background: "rgb(255 255 255 / 0.04)" }}>
+      {displays?.length ? displays.map((display, i) => {
+        const name = display.internal ? t("brightness.internal") : display.name && !display.name.startsWith("#") ? display.name : t("brightness.monitor", { n: i + 1 });
+        const label = displays.length > 1 ? `${t("brightness.short")} · ${name}` : t("brightness.short");
+        return (
+          <label key={display.id} className="flex items-center gap-2.5" title={label}>
+            <Sun size={17} className="shrink-0 lb-muted" aria-hidden />
+            <span className="min-w-0 flex-1">
+              <span className="mb-1 block truncate text-[11px] lb-muted">{label}</span>
+              <input data-testid="sysmenu-brightness" className="lb-range block w-full" type="range" min={0} max={100} step={1} value={display.percent} aria-label={label} onChange={(e) => setBrightness(display.id, Number(e.target.value))} style={{ accentColor: "var(--lb-accent)" }} />
+            </span>
+            <span className="w-10 shrink-0 text-end text-[12px] tabular-nums">{display.percent}%</span>
+          </label>
+        );
+      }) : (
+        <div className="flex items-center gap-2.5 text-[12px] lb-muted" data-testid="sysmenu-brightness-unavailable">
+          <Sun size={17} className="shrink-0" aria-hidden />
+          <span>{displays ? t("brightness.none") : t("common.loading")}</span>
+        </div>
+      )}
+      <div>
+        <div className="mb-1 ps-8 text-[11px] lb-muted">{audio.available ? t("volume.title") : t("volume.unavailable")}</div>
+        <div className="flex items-center gap-2.5">
+          <button data-testid="sysmenu-mute" className="lb-icon-btn lb-focus h-6 w-6 shrink-0" disabled={!audio.available || deviceBusy || pendingVolume !== null} aria-label={audio.muted ? t("volume.unmute") : t("volume.mute")} title={audio.muted ? t("volume.unmute") : t("volume.mute")} onClick={() => void ipc.audioSetMute(null).then((state) => { setAudio(state); setError(null); }).catch((e) => setError(errorMessage(e)))}>
+            {audio.muted ? <VolumeX size={17} style={{ color: "var(--lb-red)" }} /> : <Volume2 size={17} />}
+          </button>
+          <VolumeSlider testId="sysmenu-volume" value={audio.muted && pendingVolume === null ? 0 : volume} onChange={setVolume} onStep={(step) => setVolume(currentVolume.current + step)} label={t("volume.title")} disabled={!audio.available || deviceBusy} />
+          <span className="w-10 shrink-0 text-end text-[12px] tabular-nums">{audio.available ? `${audio.muted && pendingVolume === null ? 0 : volume}%` : "—"}</span>
+        </div>
+        <button data-testid="sysmenu-audio-output" className="lb-row lb-focus mt-1 flex w-full min-w-0 items-center gap-2 rounded-lg border-none bg-transparent px-1 py-1 text-start text-[11px] lb-muted" disabled={!audio.available || deviceBusy || pendingVolume !== null} aria-label={t("volume.output")} aria-expanded={devicesOpen && audio.available} onClick={() => setDevicesOpen((open) => !open)}>
+          <Speaker size={13} className="shrink-0" />
+          <span className="min-w-0 flex-1 truncate">{audio.deviceName || t("volume.output")}</span>
+          <ChevronRight size={13} className="rtl-flip shrink-0" style={{ transform: devicesOpen ? "rotate(90deg)" : undefined }} />
+        </button>
+        {devicesOpen && audio.available && <div role="group" aria-label={t("volume.output")} className="max-h-28 overflow-y-auto">
+          {audio.devices.map((device) => <button key={device.id} data-testid="sysmenu-audio-device" className="lb-row lb-focus flex w-full items-center gap-2 rounded-lg border-none bg-transparent px-2 py-1.5 text-start text-[12px]" aria-pressed={device.isDefault} disabled={deviceBusy || pendingVolume !== null} onClick={() => void pickDevice(device.id)}>
+            <span className="min-w-0 flex-1 truncate">{device.name || t("volume.unknownDevice")}</span>
+            {device.isDefault && <Check size={14} className="shrink-0" style={{ color: "var(--lb-accent)" }} />}
+          </button>)}
+        </div>}
+      </div>
+      {error && <div role="alert" className="break-words text-[11px]" style={{ color: "var(--lb-red)" }}>{error}</div>}
+    </div>
+  );
+}
+
 function SystemMenuBody({ onClose }: { onClose: () => void }) {
   const { t } = useI18n();
   const settings = useSettings();
@@ -423,7 +558,7 @@ function SystemMenuBody({ onClose }: { onClose: () => void }) {
   const [powerMenu, setPowerMenu] = useState(false);
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<AppHit[]>([]);
-  const [pinned, setPinned] = useState<{ name: string; path: string; iconKey: string }[]>([]);
+  const [pinned, setPinned] = useState<AppEntry[]>([]);
   const [userName, setUserName] = useState("");
   const firstRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
@@ -438,7 +573,7 @@ function SystemMenuBody({ onClose }: { onClose: () => void }) {
     // Pins in their saved order (the dock lists them first), at most two rows.
     void ipc
       .listApps()
-      .then((apps) => setPinned(apps.flatMap((a) => (a.pinnedPath ? [{ name: a.name, path: a.pinnedPath, iconKey: a.iconKey }] : [])).slice(0, PINNED_MAX)))
+      .then((apps) => setPinned(apps.filter((a) => a.pinnedPath !== null).slice(0, PINNED_MAX)))
       .catch(() => undefined);
     void ipc.userDisplayName().then(setUserName).catch(() => undefined);
   }, []);
@@ -469,7 +604,7 @@ function SystemMenuBody({ onClose }: { onClose: () => void }) {
 
   const settingsPage = (uri: string) => {
     onClose();
-    void ipc.openTarget(uri).catch(() => undefined);
+    void ipc.openTarget(uri).catch((err) => void ipc.pushToast({ id: `settings-${uri}`, kind: "system", title: t("sysmenu.failed", { action: t("sysmenu.windowsSettings") }), subtitle: errorMessage(err) }));
   };
 
   const power = (kind: PowerKind) => {
@@ -544,9 +679,9 @@ function SystemMenuBody({ onClose }: { onClose: () => void }) {
     );
   }
 
-  const launch = (path: string) => {
+  const launch = (path: string, browserProfile?: BrowserProfile | null) => {
     onClose();
-    ipc.launchApp(path).catch((err) => void ipc.pushToast({ id: `launch-${path}`, kind: "system", title: t("sysmenu.failed", { action: path }), subtitle: errorMessage(err) }));
+    ipc.launchApp(path, browserProfile).catch((err) => void ipc.pushToast({ id: `launch-${path}`, kind: "system", title: t("sysmenu.failed", { action: path }), subtitle: errorMessage(err) }));
   };
   const hits = query.trim() ? results : null;
 
@@ -582,14 +717,14 @@ function SystemMenuBody({ onClose }: { onClose: () => void }) {
       <div className="grid min-h-[150px] grid-cols-6 content-start gap-1" role="list">
         {hits
           ? hits.slice(0, PINNED_MAX).map((hit, i) => <AppCell key={hit.path} testId="sysmenu-hit" name={hit.name} iconKey={hit.path} active={i === 0} onClick={() => launch(hit.path)} />)
-          : pinned.map((app) => <AppCell key={app.path} testId="sysmenu-pin" name={app.name} iconKey={app.iconKey} onClick={() => launch(app.path)} />)}
+          : pinned.map((app) => <AppCell key={app.id} testId="sysmenu-pin" name={app.name} iconKey={app.iconKey} onClick={() => launch(app.pinnedPath!, app.browserProfile)} />)}
         {(hits ? hits.length === 0 : pinned.length === 0) && (
           <div className="col-span-6 px-2 py-6 text-center text-[12px] lb-muted">{hits ? t("search.noResults") : t("sysmenu.noPins")}</div>
         )}
       </div>
 
-      {/* Options, each with the liquid glass switch (two columns, so the menu still fits above the dock). */}
-      <div className="mt-2 grid grid-cols-2 gap-1.5" role="group" aria-label={t("sysmenu.appearance")}>
+      <div className="px-2 pb-1 pt-3 text-[13px] font-semibold">{t("sysmenu.quickSettings")}</div>
+      <div className="grid grid-cols-2 gap-1.5" role="group" aria-label={t("sysmenu.connectivity")}>
         {ethernet ? (
           <OptionRow testId="sysmenu-ethernet" icon={EthernetPort} label={t("sysmenu.ethernet")} title={`${t("sysmenu.ethernet")} · ${t("sysmenu.connected")}`} onClick={() => settingsPage("ms-settings:network-ethernet")} onMore={wifi === null ? undefined : () => setView("wifi")} moreLabel={t("net.networks")} />
         ) : (
@@ -606,8 +741,15 @@ function SystemMenuBody({ onClose }: { onClose: () => void }) {
           onMore={() => setView("bluetooth")}
           moreLabel={t("bt.devices")}
         />
-        <OptionRow testId="sysmenu-clear" icon={PanelsTopLeft} label={t("sysmenu.clear")} title={t("sysmenu.clearHint")} checked={settings?.clearMode ?? false} onClick={() => void patchSettings((x) => ({ ...x, clearMode: !x.clearMode }))} />
-        <OptionRow testId="sysmenu-ambiance" icon={Music2} label={t("sysmenu.ambiance")} title={t("sysmenu.ambianceHint")} checked={settings?.musicAmbiance ?? false} onClick={() => void patchSettings((x) => ({ ...x, musicAmbiance: !x.musicAmbiance }))} />
+        <OptionRow testId="sysmenu-airplane" icon={Plane} label={t("sysmenu.airplane")} title={t("sysmenu.openSettings", { label: t("sysmenu.airplane") })} onClick={() => settingsPage("ms-settings:network-airplanemode")} />
+        <OptionRow testId="sysmenu-hotspot" icon={RadioTower} label={t("toggle.hotspot")} title={`${t("toggle.hotspot")} · ${state("hotspot") === null ? t("sysmenu.unavailable") : state("hotspot") ? t("sysmenu.on") : t("sysmenu.off")}`} checked={state("hotspot")} busy={busy === "hotspot"} onClick={() => void toggle("hotspot")} onMore={() => settingsPage("ms-settings:network-mobilehotspot")} moreLabel={t("sysmenu.openSettings", { label: t("toggle.hotspot") })} />
+        <OptionRow testId="sysmenu-energy-saver" icon={BatteryLow} label={t("sysmenu.energySaver")} title={t("sysmenu.openSettings", { label: t("sysmenu.energySaver") })} onClick={() => settingsPage("ms-settings:powersleep")} />
+        <OptionRow testId="sysmenu-studio-effects" icon={Camera} label={t("sysmenu.studioEffects")} title={t("sysmenu.openSettings", { label: t("sysmenu.studioEffects") })} onClick={() => settingsPage("ms-settings:camera")} />
+      </div>
+      <QuickSliders />
+      <div className="mt-2 grid grid-cols-2 gap-1.5" role="group" aria-label={t("sysmenu.appearance")}>
+        <OptionRow testId="sysmenu-clear" icon={PanelsTopLeft} label={t("sysmenu.clear")} title={t("sysmenu.clearHint")} checked={settings?.clearMode ?? false} onClick={() => void patchSettings((x) => ({ ...x, theme: x.theme === "system" ? "liquid-glass" : x.theme, clearMode: !x.clearMode }))} />
+        <OptionRow testId="sysmenu-ambiance" icon={Music2} label={t("sysmenu.ambiance")} title={t("sysmenu.ambianceHint")} checked={settings?.musicAmbiance ?? false} onClick={() => void patchSettings((x) => ({ ...x, theme: x.theme === "system" ? "liquid-glass" : x.theme, musicAmbiance: !x.musicAmbiance }))} />
         <OptionRow testId="sysmenu-dnd" icon={Moon} label={t("sysmenu.dnd")} title={t("sysmenu.dndHint")} checked={settings?.doNotDisturb ?? false} onClick={() => void patchSettings((x) => ({ ...x, doNotDisturb: !x.doNotDisturb }))} />
         <OptionRow testId="sysmenu-bulge" icon={Droplets} label={t("sysmenu.bulge")} title={t("sysmenu.bulgeHint")} checked={settings?.glassBulge ?? true} onClick={() => void patchSettings((x) => ({ ...x, glassBulge: !(x.glassBulge ?? true) }))} />
         <OptionRow testId="sysmenu-capture" icon={ScreenShare} label={t("sysmenu.captureVisible")} title={t("sysmenu.captureVisibleHint")} checked={settings?.captureVisible ?? false} onClick={() => void patchSettings((x) => ({ ...x, captureVisible: !x.captureVisible }))} />
@@ -725,7 +867,8 @@ export function WindowsButton() {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLButtonElement | null>(null);
   const settings = useSettings();
-  const glass = settings ? (THEMES[settings.theme]?.usesGlassShader ?? false) && !settings.clearMode : false;
+  const appearance = useHub((s) => taskbarAppearanceForTheme(s.settings?.theme ?? "liquid-glass", s.taskbarAppearance));
+  const glass = !appearance && !!settings && resolveTheme(settings.theme).usesGlassShader && !settings.clearMode;
   return (
     <>
       <button

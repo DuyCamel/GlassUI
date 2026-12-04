@@ -101,7 +101,7 @@ export function SearchWidget({ span, preview }: WidgetProps) {
   const input = useRef<HTMLInputElement | null>(null);
   const card = useRef<HTMLDivElement | null>(null);
   const seq = useRef(0);
-  const [ctx, setCtx] = useState<{ x: number; y: number; hit: AppHit; pinned: boolean } | null>(null);
+  const [ctx, setCtx] = useState<{ x: number; y: number; hit: AppHit; pinned: string | null } | null>(null);
   const [windows, setWindows] = useState<AppEntry[]>([]);
   const [clips, setClips] = useState<ClipItem[]>([]);
   const [hung, setHung] = useState<HungApp[] | null>(null);
@@ -132,7 +132,7 @@ export function SearchWidget({ span, preview }: WidgetProps) {
     const at = { x: e.clientX, y: e.clientY };
     ipc
       .listApps()
-      .then((apps) => setCtx({ ...at, hit, pinned: apps.some((a) => a.pinnedPath === hit.path) }))
+      .then((apps) => setCtx({ ...at, hit, pinned: apps.find((a) => a.pinnedPath === hit.path)?.id ?? null }))
       .catch((err) => setError(errorMessage(err)));
   };
 
@@ -466,7 +466,7 @@ export function SearchWidget({ span, preview }: WidgetProps) {
               onClose={() => setCtx(null)}
               items={[
                 ctx.pinned
-                  ? { id: "unpin", label: t("apps.unpin"), icon: PinOff, onSelect: () => ipc.unpinApp(ctx.hit.path).catch((e) => setError(errorMessage(e))) }
+                  ? { id: "unpin", label: t("apps.unpin"), icon: PinOff, onSelect: () => ipc.unpinApp(ctx.pinned!).catch((e) => setError(errorMessage(e))) }
                   : { id: "pin", label: t("apps.pin"), icon: Pin, onSelect: () => ipc.pinApp(ctx.hit.path, ctx.hit.name, ctx.hit.path).catch((e) => setError(errorMessage(e))) },
               ]}
             />

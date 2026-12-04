@@ -8,14 +8,15 @@
 import { AppWindow, Droplet, Gamepad2, Music } from "lucide-react";
 import { useEffect, useState, type CSSProperties } from "react";
 import { LiquidGlassToggle } from "./LiquidGlassToggle";
-import { GLASS_TINTS, GLASS_TINT_ORDER, SIZES, SIZE_ORDER } from "../engine/ThemeEngine";
+import { GLASS_TINTS, GLASS_TINT_ORDER, SIZES, SIZE_ORDER, resolveTheme, taskbarAppearanceForTheme } from "../engine/ThemeEngine";
+import { useHub } from "../engine/DataHub";
 import { I18nProvider, LANGUAGES, useI18n, type TranslationKey } from "../i18n";
 import { patchSettings, useSettings } from "../lib/hooks";
 import { ipc } from "../lib/ipc";
 import type { Language, Settings, WindowAnimationStyle } from "../types/winglass";
 
 const STEPS = 4;
-const LANGUAGE_ORDER: Language[] = ["en", "fr", "es", "pt", "de", "nl", "it", "ru", "tr", "ar", "ja", "ko", "zh"];
+const LANGUAGE_ORDER: Language[] = ["en", "fr", "es", "pt", "de", "nl", "it", "ru", "tr", "ar", "ja", "ko", "zh", "vi"];
 const MOTIONS: Exclude<WindowAnimationStyle, "none">[] = ["genie", "pop", "glide"];
 const HEADS: Array<[TranslationKey, TranslationKey]> = [
   ["setup.lang.title", "setup.lang.subtitle"],
@@ -45,6 +46,8 @@ export function SetupWizard() {
 
 function Wizard({ s, onLanguage }: { s: Settings; onLanguage: (id: Language) => void }) {
   const { t } = useI18n();
+  const appearance = useHub((h) => taskbarAppearanceForTheme(s.theme, h.taskbarAppearance));
+  const theme = appearance ? resolveTheme(s.theme, appearance) : null;
   const [step, setStep] = useState(0);
   const [dir, setDir] = useState<"next" | "back">("next");
   const go = (to: number) => {
@@ -66,12 +69,12 @@ function Wizard({ s, onLanguage }: { s: Settings; onLanguage: (id: Language) => 
 
   const tint = GLASS_TINTS[s.glassTint] ?? [];
   const cardStyle = {
-    "--lb-text": "#F3F4F6",
-    "--lb-muted": "rgb(235 235 245 / 0.62)",
+    "--lb-text": theme?.text ?? "#F3F4F6",
+    "--lb-muted": theme?.muted ?? "rgb(235 235 245 / 0.62)",
     "--lgw-tint": tint[0] ?? "rgb(255 255 255 / 0.35)",
     color: "var(--lb-text)",
     // Obsidian glass slab: upper sheen, the picked tint washing in from the top, translucent base.
-    background:
+    background: theme?.surface ??
       "linear-gradient(180deg, rgb(255 255 255 / 0.1), transparent 24%), linear-gradient(180deg in oklch, color-mix(in oklch, var(--lgw-tint) 24%, transparent), transparent 58%), rgb(14 16 21 / 0.9)",
   } as CSSProperties;
 
@@ -173,7 +176,7 @@ function StyleSlide({ s }: { s: Settings }) {
             role="radio"
             aria-checked={s.glassTint === id}
             className="lgw-choice lb-focus flex min-w-0 items-center gap-3 rounded-full py-2 ps-2 pe-4 text-start"
-            onClick={() => save((x) => ({ ...x, glassTint: id }))}
+            onClick={() => save((x) => ({ ...x, theme: x.theme === "system" ? "liquid-glass" : x.theme, glassTint: id }))}
           >
             <TintDrop colors={GLASS_TINTS[id]} />
             <span className="truncate text-[13px] font-semibold">{t(`tint.${id}`)}</span>
@@ -191,7 +194,7 @@ function StyleSlide({ s }: { s: Settings }) {
           checked={s.musicAmbiance}
           iconOff={<Droplet strokeWidth={2.6} />}
           iconOn={<Music strokeWidth={2.6} />}
-          onChange={(v) => save((x) => ({ ...x, musicAmbiance: v }))}
+          onChange={(v) => save((x) => ({ ...x, theme: x.theme === "system" ? "liquid-glass" : x.theme, musicAmbiance: v }))}
         />
       </div>
     </>

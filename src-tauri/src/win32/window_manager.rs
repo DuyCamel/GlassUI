@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use once_cell::sync::Lazy;
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, Monitor, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, Monitor, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
@@ -24,9 +24,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetClientRect, GetCursorPos, SetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+    GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
     GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_TOPMOST, IsZoomed, LWA_ALPHA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_CAPTION, WS_THICKFRAME, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_CAPTION, WS_THICKFRAME, WS_EX_APPWINDOW, WS_EX_LAYERED,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
@@ -160,6 +160,32 @@ fn pick_monitor(app: &AppHandle, preferred: Option<&str>) -> Option<Monitor> {
     app.primary_monitor().ok().flatten().or_else(|| monitors.into_iter().next())
 }
 
+fn place_overlay(window: &WebviewWindow, geometry: MonitorRect) {
+    let window = window.clone();
+    let _ = window.clone().run_on_main_thread(move || {
+        let Ok(raw) = window.hwnd() else { return };
+        let hwnd = HWND(raw.0);
+        let wanted = RECT {
+            left: geometry.x,
+            top: geometry.y,
+            right: geometry.x + geometry.width as i32,
+            bottom: geometry.y + geometry.height as i32,
+        };
+        // A cross-monitor move can synchronously apply WM_DPICHANGED's suggested bounds.
+        for _ in 0..2 {
+            let mut current = RECT::default();
+            unsafe {
+                if GetWindowRect(hwnd, &mut current).is_err() || current == wanted {
+                    break;
+                }
+                if SetWindowPos(hwnd, None, geometry.x, geometry.y, geometry.width as i32, geometry.height as i32, SWP_NOACTIVATE | SWP_NOZORDER).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+}
+
 /// Position dock + toast windows for the current settings. Returns the layout sent to webviews.
 pub fn layout_windows(app: &AppHandle) -> Option<DockLayout> {
     let state = app.state::<AppState>();
@@ -176,16 +202,14 @@ pub fn layout_windows(app: &AppHandle) -> Option<DockLayout> {
 
     if let Some(dock) = app.get_webview_window("dock") {
         let g = dock_geometry(monitor_rect, work.size.width, scale, dock_h, edge);
-        let _ = dock.set_size(PhysicalSize::new(g.width, g.height));
-        let _ = dock.set_position(PhysicalPosition::new(g.x, g.y));
+        place_overlay(&dock, g);
     }
 
     sync_extra_docks(app, &settings, &monitor, edge, dock_h);
 
     if let Some(toast) = app.get_webview_window("toast") {
         let g = toast_geometry(monitor_rect, scale, dock_h, edge);
-        let _ = toast.set_size(PhysicalSize::new(g.width, g.height));
-        let _ = toast.set_position(PhysicalPosition::new(g.x, g.y));
+        place_overlay(&toast, g);
     }
 
     Some(DockLayout {
@@ -238,8 +262,7 @@ fn sync_extra_docks(app: &AppHandle, settings: &crate::storage::settings::Settin
         let rect = MonitorRect { x: monitor.position().x, y: monitor.position().y, width: monitor.size().width, height: monitor.size().height };
         let g = dock_geometry(rect, monitor.work_area().size.width, monitor.scale_factor(), dock_h, edge);
         if let Some(window) = app.get_webview_window(&label) {
-            let _ = window.set_size(PhysicalSize::new(g.width, g.height));
-            let _ = window.set_position(PhysicalPosition::new(g.x, g.y));
+            place_overlay(&window, g);
             continue;
         }
         {
@@ -267,8 +290,7 @@ fn sync_extra_docks(app: &AppHandle, settings: &crate::storage::settings::Settin
                 builder = builder.additional_browser_args(&args);
             }
             if let Ok(window) = builder.build() {
-                let _ = window.set_size(PhysicalSize::new(g.width, g.height));
-                let _ = window.set_position(PhysicalPosition::new(g.x, g.y));
+                place_overlay(&window, g);
                 prepare_overlay(&window);
             }
             EXTRA_BUILDING.lock().retain(|l| *l != label);
@@ -296,6 +318,7 @@ pub fn snap_to_cursor(app: &AppHandle) -> Option<DockEdge> {
         settings.position = edge.as_str().to_string();
         settings.monitor = monitor.name().cloned();
         let _ = settings.save(&state.db);
+        let _ = app.emit("settings:changed", &*settings);
     }
     relayout_and_broadcast(app);
     Some(edge)
@@ -666,7 +689,7 @@ const HIT_TEST_EVERY: Duration = Duration::from_millis(33);
 const HIT_TEST_IDLE_EVERY: Duration = Duration::from_millis(100);
 
 /// One hit-test pass. Returns whether the cursor is near an interactive rect (fast polling).
-fn hit_test_tick() -> bool {
+fn hit_test_tick(app: &AppHandle) -> bool {
     let mut cursor = POINT::default();
     if unsafe { GetCursorPos(&mut cursor) }.is_err() {
         return false;
@@ -674,10 +697,10 @@ fn hit_test_tick() -> bool {
     let mut near = false;
     // Decide under the lock, act after releasing it: the Tauri call dispatches to the main
     // thread, which may itself be waiting for this lock inside `set_hit_regions`.
-    let mut changes: Vec<(isize, bool)> = Vec::new();
+    let mut changes = Vec::new();
     {
         let mut map = HIT_REGIONS.lock();
-        for entry in map.values_mut() {
+        for (label, entry) in map.iter_mut() {
             let interactive = if entry.capture_all {
                 true
             } else if let Some((origin, scale)) = client_mapping(entry.hwnd, entry.css_width) {
@@ -691,33 +714,33 @@ fn hit_test_tick() -> bool {
             if entry.interactive != Some(interactive) {
                 entry.interactive = Some(interactive);
                 if entry.hwnd != 0 {
-                    changes.push((entry.hwnd, interactive));
+                    changes.push((label.clone(), entry.hwnd, interactive, entry.css_width));
                 }
             }
         }
     }
-    for (hwnd, interactive) in changes {
+    for (label, hwnd, interactive, css_width) in changes {
         set_click_through(HWND(hwnd as *mut core::ffi::c_void), !interactive);
-        // The move that brought the cursor in went to the window below (we were still click-through).
-        // Re-post the cursor where it is so the webview gets a pointermove even if the mouse stops now;
-        // otherwise the hovered icon only magnifies after the next physical move.
-        if interactive {
-            unsafe {
-                let _ = SetCursorPos(cursor.x, cursor.y);
+        // The entering move went to the window below; sync hover without warping the OS cursor.
+        let mut current = POINT::default();
+        if is_dock_label(&label) && unsafe { GetCursorPos(&mut current) }.is_ok() {
+            if let Some((origin, scale)) = client_mapping(hwnd, css_width) {
+                let point = [(current.x - origin.x) as f64 / scale, (current.y - origin.y) as f64 / scale];
+                let _ = app.emit_to(label.as_str(), "dock:pointer-sync", point);
             }
         }
     }
     near
 }
 
-pub fn start_hit_testing() {
+pub fn start_hit_testing(app: AppHandle) {
     if HIT_THREAD_STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
     std::thread::Builder::new()
         .name("winglass-hittest".into())
-        .spawn(|| loop {
-            let near = hit_test_tick();
+        .spawn(move || loop {
+            let near = hit_test_tick(&app);
             std::thread::sleep(if near { HIT_TEST_EVERY } else { HIT_TEST_IDLE_EVERY });
         })
         .expect("spawn hit-test thread");
@@ -1158,6 +1181,10 @@ fn monitor_at(cursor: POINT) -> Option<(RECT, String)> {
     }
 }
 
+fn follow_at_edge(cursor: POINT, monitor: RECT, edge: DockEdge, all_monitors: bool, hold: bool) -> bool {
+    !all_monitors && !hold && at_reveal_edge(cursor, monitor, dock_span_on(monitor, edge), edge)
+}
+
 /// Read the cursor, the dock's rects and holds for one auto-hide step. The second value names
 /// another monitor whose docked edge the cursor touches: the dock moves there. The third says the
 /// cursor is near the dock or its edge (fast polling) rather than far away on the screen.
@@ -1173,9 +1200,10 @@ fn sample_auto_hide(app: &AppHandle, dock_hwnd: HWND, edge: DockEdge) -> Option<
     let span = if edge.vertical() { (window.top, window.bottom) } else { (window.left, window.right) };
     let mut at_edge = at_reveal_edge(cursor, monitor, span, edge);
     let mut move_to = None;
-    if !at_edge {
+    let all_monitors = app.state::<AppState>().settings.read().dock_all_monitors;
+    if !at_edge && !all_monitors {
         if let Some((other, name)) = monitor_at(cursor).filter(|(r, _)| *r != monitor) {
-            if at_reveal_edge(cursor, other, dock_span_on(other, edge), edge) {
+            if follow_at_edge(cursor, other, edge, all_monitors, held || modal_open || any_mouse_button_down()) {
                 at_edge = true;
                 move_to = Some(name);
             }
@@ -1191,8 +1219,12 @@ fn move_dock_to(app: &AppHandle, monitor_name: String) {
     {
         let state = app.state::<AppState>();
         let mut settings = state.settings.write();
+        if settings.dock_all_monitors || settings.monitor.as_deref() == Some(monitor_name.as_str()) {
+            return;
+        }
         settings.monitor = Some(monitor_name);
         let _ = settings.save(&state.db);
+        let _ = app.emit("settings:changed", &*settings);
     }
     relayout_and_broadcast(app);
 }
@@ -1706,6 +1738,25 @@ mod tests {
         assert!(!at_reveal_edge(pt(-960, 1195), left, span, DockEdge::Bottom));
         assert!(!at_reveal_edge(pt(-1910, 1199), left, span, DockEdge::Bottom));
         assert_eq!(dock_span_on(MON, DockEdge::Bottom), (38, 1882));
+    }
+
+    #[test]
+    fn cursor_follow_is_disabled_with_per_monitor_docks_or_an_active_hold() {
+        let left = RECT { left: -1920, top: 120, right: 0, bottom: 1200 };
+        for (edge, cursor) in [
+            (DockEdge::Bottom, pt(-960, 1199)),
+            (DockEdge::Top, pt(-960, 120)),
+            (DockEdge::Left, pt(-1920, 660)),
+            (DockEdge::Right, pt(-1, 660)),
+        ] {
+            assert!(follow_at_edge(cursor, left, edge, false, false));
+            assert!(!follow_at_edge(cursor, left, edge, true, false));
+            assert!(!follow_at_edge(cursor, left, edge, false, true));
+            assert!(!follow_at_edge(cursor, left, edge, true, true));
+            assert!(!follow_at_edge(pt(-960, 660), left, edge, false, false));
+        }
+        assert!(!follow_at_edge(pt(-1910, 1199), left, DockEdge::Bottom, false, false));
+        assert!(!follow_at_edge(pt(960, 1199), left, DockEdge::Bottom, false, false));
     }
 
     #[test]

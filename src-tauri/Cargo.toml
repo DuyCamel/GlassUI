@@ -51,6 +51,14 @@ opt-level = "z"
 panic = "unwind"
 strip = true
 
+# Optimize the CPU rasterizer for speed while keeping dependencies size-optimized.
+[profile.release.package.winglass]
+opt-level = 3
+
+# The per-pixel animation loop needs optimization even during `tauri dev`.
+[profile.dev.package.winglass]
+opt-level = 2
+
 [features]
 # `cargo build --release` must embed the frontend (custom protocol) rather than expect the Vite dev
 # server. `tauri dev` runs with --no-default-features, so development still gets hot reload.

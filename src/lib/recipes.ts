@@ -3,14 +3,14 @@
 // unknown widgets / spans are dropped, and nothing else in the file (accounts, paths, secrets) is read.
 // Pure module (no React, no IPC) so the self-check can run it: node scripts/check-recipes.mjs
 
-import type { DockPosition, GlassTint, LayoutItem, Settings, SizePreset, Span, ThemeId } from "../types/winglass";
+import type { DockPosition, GlassTint, LayoutItem, Settings, SizePreset, Span, ThemeSelection } from "../types/winglass";
 
 export const RECIPE_FORMAT = "winglass-recipe";
 export const RECIPE_VERSION = 1;
 const MAX_ITEMS = 60;
 const MAX_BYTES = 256 * 1024;
 
-const THEME_IDS: ThemeId[] = ["liquid-glass", "matte-glass", "midnight", "white", "black"];
+const THEME_IDS: ThemeSelection[] = ["system", "liquid-glass", "matte-glass", "midnight", "white", "black"];
 const SIZE_IDS: SizePreset[] = ["xs", "compact", "medium", "large"];
 const POSITIONS: DockPosition[] = ["bottom", "top", "left", "right"];
 const TINTS: GlassTint[] = ["clear", "azure", "violet", "mint", "smoke", "rose", "amber", "ocean"];

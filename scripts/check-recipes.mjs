@@ -45,6 +45,13 @@ assert.equal(applied.theme, "midnight");
 assert.equal(applied.monitor, "\\\\.\\DISPLAY2");
 assert.equal(applied.language, "fr");
 
+for (const theme of ["system", "liquid-glass", "matte-glass", "midnight", "white", "black"]) {
+  const exported = recipeFrom("theme", "", { ...current, theme }, []);
+  const imported = parseRecipe(JSON.stringify(exported), sizesOf);
+  assert.equal(imported.settings.theme, theme);
+  assert.equal(applyRecipeSettings(current, imported).theme, theme);
+}
+
 // Starters are valid recipes themselves.
 for (const r of STARTER_RECIPES) {
   const again = parseRecipe(JSON.stringify(r), (id) => ["auto", "1x1", "2x1", "3x1"].includes(id) ? undefined : ["auto", "1x1", "2x1", "3x1"]);

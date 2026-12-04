@@ -165,6 +165,87 @@ impl Default for PrayerConfig {
     }
 }
 
+/// Bounded, procedural wallpaper data only: no paths, URLs, scripts or video sources.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WallpaperPreset {
+    pub id: String,
+    pub name: String,
+    pub season: String,
+    pub speed: f64,
+    pub density: f64,
+    pub glow: f64,
+}
+
+impl Default for WallpaperPreset {
+    fn default() -> Self {
+        Self { id: "lakeside-summer".into(), name: String::new(), season: "summer".into(), speed: 0.7, density: 1.0, glow: 0.65 }
+    }
+}
+
+impl WallpaperPreset {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.id.is_empty() || self.id.chars().count() > 80 || self.id.chars().any(char::is_control) {
+            return Err("wallpaper id must contain 1 to 80 printable characters".into());
+        }
+        if self.name.chars().count() > 60 || self.name.chars().any(char::is_control) {
+            return Err("wallpaper name must contain at most 60 printable characters".into());
+        }
+        if !["spring", "summer", "autumn", "winter", "night"].contains(&self.season.as_str()) {
+            return Err("invalid wallpaper season".into());
+        }
+        for (name, value, min, max) in [("speed", self.speed, 0.25, 1.5), ("density", self.density, 0.75, 1.5), ("glow", self.glow, 0.0, 1.0)] {
+            if !value.is_finite() || !(min..=max).contains(&value) {
+                return Err(format!("wallpaper {name} must be finite and between {min} and {max}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn normalize(&mut self) {
+        self.id = self.id.chars().filter(|c| !c.is_control()).take(80).collect();
+        if self.id.is_empty() { self.id = Self::default().id; }
+        self.name = self.name.chars().filter(|c| !c.is_control()).take(60).collect();
+        if !["spring", "summer", "autumn", "winter", "night"].contains(&self.season.as_str()) { self.season = "summer".into(); }
+        self.speed = if self.speed.is_finite() { self.speed.clamp(0.25, 1.5) } else { 0.7 };
+        self.density = if self.density.is_finite() { self.density.clamp(0.75, 1.5) } else { 1.0 };
+        self.glow = if self.glow.is_finite() { self.glow.clamp(0.0, 1.0) } else { 0.65 };
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WallpaperConfig {
+    pub enabled: bool,
+    pub active: WallpaperPreset,
+    pub saved: Vec<WallpaperPreset>,
+    pub fps: u32,
+    pub pause_on_battery: bool,
+}
+
+impl Default for WallpaperConfig {
+    fn default() -> Self {
+        Self { enabled: false, active: WallpaperPreset::default(), saved: Vec::new(), fps: 24, pause_on_battery: true }
+    }
+}
+
+impl WallpaperConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if ![15, 24, 30].contains(&self.fps) { return Err("wallpaper fps must be 15, 24 or 30".into()); }
+        if self.saved.len() > 24 { return Err("at most 24 wallpaper presets can be saved".into()); }
+        self.active.validate()?;
+        for preset in &self.saved { preset.validate()?; }
+        Ok(())
+    }
+
+    fn normalize(&mut self) {
+        self.active.normalize();
+        self.saved.truncate(24);
+        for preset in &mut self.saved { preset.normalize(); }
+        if ![15, 24, 30].contains(&self.fps) { self.fps = 24; }
+    }
+}
+
 /// Default « Clair ↔ Givré » level: clear enough for the desktop to read through the glass.
 pub const DEFAULT_FROST_LEVEL: f64 = 0.2;
 
@@ -204,7 +285,7 @@ pub struct Settings {
     /// value (fresh install or an older settings document) starts on when the PC is low-end.
     pub eco_mode: bool,
     pub accent: String,
-    /// UI language: "fr" (default) | "en" | "es" | "de" | "pt" | "it" | "ru" | "tr" | "ar" | "ja" | "ko" | "zh" | "nl".
+    /// UI language: "fr" (default) | "en" | "es" | "de" | "pt" | "it" | "ru" | "tr" | "ar" | "ja" | "ko" | "zh" | "nl" | "vi".
     pub language: String,
     /// « Clair ↔ Givré »: 0.0 ultra-clear optical glass .. 1.0 deep matte frost (0.2 default).
     pub glass_frost_level: f64,
@@ -241,6 +322,7 @@ pub struct Settings {
     pub automations: Automations,
     pub providers: ProviderConfig,
     pub prayer: PrayerConfig,
+    pub wallpaper: WallpaperConfig,
 }
 
 impl Default for WorldClock {
@@ -297,6 +379,7 @@ impl Default for Settings {
             automations: Automations::default(),
             providers: ProviderConfig::default(),
             prayer: PrayerConfig::default(),
+            wallpaper: WallpaperConfig::default(),
         }
     }
 }
@@ -313,9 +396,18 @@ impl Settings {
 
     /// Parse a stored document, upgrading older revisions. Returns `(settings, changed)`.
     pub fn parse(json: &str) -> (Settings, bool) {
-        let Ok(mut settings) = serde_json::from_str::<Settings>(json) else { return (Settings::default(), false) };
-        // `#[serde(default)]` fills a missing `schema` with the current one, so read it raw.
         let raw = serde_json::from_str::<serde_json::Value>(json).ok();
+        let Some(mut document) = raw.clone() else { return (Settings::default(), false) };
+        // A malformed optional wallpaper document must not reset the user's dock / taskbar choices.
+        let mut repaired_wallpaper = false;
+        if let Some(wallpaper) = document.get_mut("wallpaper") {
+            if serde_json::from_value::<WallpaperConfig>(wallpaper.clone()).is_err() {
+                *wallpaper = serde_json::to_value(WallpaperConfig::default()).unwrap_or_default();
+                repaired_wallpaper = true;
+            }
+        }
+        let Ok(mut settings) = serde_json::from_value::<Settings>(document) else { return (Settings::default(), false) };
+        // `#[serde(default)]` fills a missing `schema` with the current one, so read it raw.
         let stored = raw.as_ref().and_then(|v| v.get("schema").and_then(|s| s.as_u64())).unwrap_or(1) as u32;
         let migrated = stored < SCHEMA;
         if stored < 2 && settings.taskbar_mode == "auto_hide" {
@@ -358,7 +450,10 @@ impl Settings {
         settings.dock_radius = if settings.dock_radius.is_finite() { settings.dock_radius.clamp(8.0, 34.0) } else { 22.0 };
         settings.glass_refraction = if settings.glass_refraction.is_finite() { settings.glass_refraction.clamp(0.5, 2.0) } else { 1.0 };
         settings.schema = SCHEMA;
-        (settings, migrated)
+        let previous_wallpaper = settings.wallpaper.clone();
+        settings.wallpaper.normalize();
+        let changed = migrated || repaired_wallpaper || settings.wallpaper != previous_wallpaper;
+        (settings, changed)
     }
 
     pub fn save(&self, db: &Db) -> Result<(), String> {
@@ -366,9 +461,9 @@ impl Settings {
         db.kv_set("settings", &json).map_err(|e| e.to_string())
     }
 
-    /// The liquid-glass backdrop is captured only while the bar itself is drawn: Mode Clear removes it.
+    /// Clear removes only manual glass; System mode retains its Windows surface.
     pub fn uses_glass_capture(&self) -> bool {
-        matches!(self.theme.as_str(), "liquid-glass" | "matte-glass") && !self.clear_mode
+        self.theme == "system" || (matches!(self.theme.as_str(), "liquid-glass" | "matte-glass") && !self.clear_mode)
     }
 
     /// Dock bar height in logical pixels for the size preset.
@@ -384,7 +479,91 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_FROST_LEVEL, Settings};
+    use super::{DEFAULT_FROST_LEVEL, Settings, WallpaperConfig, WallpaperPreset};
+
+    #[test]
+    fn wallpaper_defaults_are_opt_in_and_match_frontend_camel_case_contract() {
+        let wallpaper = WallpaperConfig::default();
+        assert_eq!(serde_json::to_value(&wallpaper).unwrap(), serde_json::json!({
+            "enabled": false,
+            "active": { "id": "lakeside-summer", "name": "", "season": "summer", "speed": 0.7, "density": 1.0, "glow": 0.65 },
+            "saved": [], "fps": 24, "pauseOnBattery": true,
+        }));
+        let (old, _) = Settings::parse(r#"{"schema":7,"theme":"midnight","taskbarMode":"native"}"#);
+        assert_eq!(old.wallpaper, wallpaper);
+        assert_eq!((old.theme.as_str(), old.taskbar_mode.as_str()), ("midnight", "native"));
+        assert!(wallpaper.validate().is_ok());
+    }
+
+    #[test]
+    fn wallpaper_validation_rejects_unbounded_and_nonfinite_inputs_before_save() {
+        let mut config = WallpaperConfig::default();
+        for season in ["spring", "summer", "autumn", "winter", "night"] {
+            config.active.season = season.into();
+            assert!(config.validate().is_ok());
+        }
+        config.active.season = "video".into();
+        assert!(config.validate().is_err());
+        config = WallpaperConfig::default();
+        for speed in [f64::NAN, f64::INFINITY, 0.24, 1.51] {
+            config.active.speed = speed;
+            assert!(config.validate().is_err());
+        }
+        config.active.speed = 0.25;
+        for density in [f64::NAN, f64::NEG_INFINITY, 0.74, 1.51] {
+            config.active.density = density;
+            assert!(config.validate().is_err());
+        }
+        config.active.density = 1.5;
+        for glow in [f64::NAN, f64::INFINITY, -0.01, 1.01] {
+            config.active.glow = glow;
+            assert!(config.validate().is_err());
+        }
+        config.active.glow = 0.0;
+        for fps in [0, 14, 16, 25, 31, 120] { config.fps = fps; assert!(config.validate().is_err()); }
+        for fps in [15, 24, 30] { config.fps = fps; assert!(config.validate().is_ok()); }
+        config.active.name = "é".repeat(60);
+        assert!(config.validate().is_ok(), "bounds count characters, not UTF-8 bytes");
+        config.active.name.push('x');
+        assert!(config.validate().is_err());
+        config.active.name.clear();
+        config.active.id = "x".repeat(81);
+        assert!(config.validate().is_err());
+        config.active.id = "bad\nidentifier".into();
+        assert!(config.validate().is_err());
+        config.active.id.clear();
+        assert!(config.validate().is_err());
+        config.active = WallpaperPreset::default();
+        config.saved = vec![WallpaperPreset::default(); 24];
+        assert!(config.validate().is_ok());
+        config.saved.push(WallpaperPreset::default());
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn stored_wallpaper_is_repaired_without_resetting_existing_settings() {
+        let mut doc = serde_json::to_value(Settings { theme: "midnight".into(), taskbar_mode: "native".into(), ..Settings::default() }).unwrap();
+        doc["wallpaper"] = serde_json::json!({
+            "enabled": true, "active": { "id": "", "name": "x".repeat(90), "season": "javascript", "speed": -1.0, "density": 20.0, "glow": 2.0 },
+            "fps": 240, "saved": vec![WallpaperPreset::default(); 40], "pauseOnBattery": false,
+        });
+        let (settings, changed) = Settings::parse(&doc.to_string());
+        assert!(changed);
+        assert_eq!((settings.theme.as_str(), settings.taskbar_mode.as_str()), ("midnight", "native"));
+        assert_eq!((settings.wallpaper.active.speed, settings.wallpaper.active.density, settings.wallpaper.active.glow), (0.25, 1.5, 1.0));
+        assert_eq!(settings.wallpaper.active.name.len(), 60);
+        assert_eq!(settings.wallpaper.active.season, "summer");
+        assert_eq!((settings.wallpaper.fps, settings.wallpaper.saved.len()), (24, 24));
+        assert!(settings.wallpaper.validate().is_ok());
+        assert!(!settings.wallpaper.pause_on_battery);
+        let (_, changed) = Settings::parse(&serde_json::to_string(&settings).unwrap());
+        assert!(!changed, "normalization is persisted once without a schema bump");
+        doc["wallpaper"] = serde_json::json!({ "active": null, "fps": "unbounded" });
+        let (settings, changed) = Settings::parse(&doc.to_string());
+        assert!(changed);
+        assert_eq!(settings.wallpaper, WallpaperConfig::default());
+        assert_eq!(settings.theme, "midnight");
+    }
 
     #[test]
     fn first_launch_is_french_matte_live_glass_with_hidden_taskbar() {
@@ -395,6 +574,25 @@ mod tests {
         assert!(s.launch_at_login);
         assert_eq!(s.taskbar_mode, "completely_hidden");
         assert_eq!(s.position, "bottom");
+    }
+
+    #[test]
+    fn glass_capture_follows_theme_selection_and_clear_mode() {
+        let mut settings = Settings::default();
+        for (theme, uses_capture) in [
+            ("liquid-glass", true),
+            ("matte-glass", true),
+            ("system", true),
+            ("midnight", false),
+            ("white", false),
+            ("black", false),
+        ] {
+            settings.theme = theme.into();
+            for clear in [false, true] {
+                settings.clear_mode = clear;
+                assert_eq!(settings.uses_glass_capture(), theme == "system" || (uses_capture && !clear), "theme={theme}, clear={clear}");
+            }
+        }
     }
 
     #[test]

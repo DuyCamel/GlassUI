@@ -16,7 +16,7 @@ const SAMPLE: BrightnessDisplay[] = [{ id: "internal", name: "", internal: true,
 const WHEEL_STEP = 5;
 
 /** One write in flight per display; the newest requested value is sent next. */
-function useCoalescedWriter(onResult: (d: BrightnessDisplay) => void, onError: (e: string) => void) {
+export function useBrightnessWriter(onResult: (d: BrightnessDisplay) => void, onError: (e: string) => void) {
   const state = useRef(new Map<string, { busy: boolean; next: number | null }>());
   return useCallback(
     (id: string, percent: number) => {
@@ -30,7 +30,7 @@ function useCoalescedWriter(onResult: (d: BrightnessDisplay) => void, onError: (
         s.busy = true;
         ipc
           .setBrightness(id, value)
-          .then(onResult)
+          .then((display) => { if (s.next === null) onResult(display); })
           .catch((e) => onError(errorMessage(e)))
           .finally(() => {
             s.busy = false;
@@ -90,7 +90,7 @@ export function BrightnessWidget({ span, preview: previewProp }: WidgetProps) {
   }, [preview]);
 
   const onResult = useCallback((d: BrightnessDisplay) => setDisplays((list) => list?.map((x) => (x.id === d.id ? { ...x, percent: d.percent } : x)) ?? list), []);
-  const write = useCoalescedWriter(onResult, setError);
+  const write = useBrightnessWriter(onResult, setError);
 
   const setOne = (id: string, percent: number) => {
     const p = Math.max(0, Math.min(100, Math.round(percent)));

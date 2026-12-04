@@ -160,7 +160,7 @@ function AppButton(props: {
     launching.current = true;
     bounce();
     ipc
-      .launchApp(target)
+      .launchApp(target, app.browserProfile)
       .catch((e) => {
         setBouncing(false);
         onError(errorMessage(e));
@@ -229,7 +229,7 @@ function AppButton(props: {
   const elevatable = !!target && !/^shell:|\.url$/i.test(target);
   const ctxItems: MenuItem[] = [
     { id: "open", label: running ? t("apps.newWindow") : t("apps.open"), icon: AppWindowIcon, disabled: !target, onSelect: launch },
-    { id: "admin", label: t("apps.runAsAdmin"), icon: ShieldCheck, disabled: !elevatable, onSelect: () => target && ipc.launchAppAdmin(target).catch((e) => onError(errorMessage(e))) },
+    { id: "admin", label: t("apps.runAsAdmin"), icon: ShieldCheck, disabled: !elevatable, onSelect: () => target && ipc.launchAppAdmin(target, app.browserProfile).catch((e) => onError(errorMessage(e))) },
     { id: "location", label: t("apps.openLocation"), icon: FolderOpen, disabled: !app.exePath, onSelect: () => app.exePath && ipc.openPath(app.exePath).catch((e) => onError(errorMessage(e))) },
     ...(recent.length
       ? [{
@@ -248,14 +248,14 @@ function AppButton(props: {
         }]
       : []),
     pinned
-      ? { id: "unpin", label: t("apps.unpin"), icon: PinOff, separatorBefore: true, onSelect: () => ipc.unpinApp(app.pinnedPath!).then(onChanged, (e) => onError(errorMessage(e))) }
+      ? { id: "unpin", label: t("apps.unpin"), icon: PinOff, separatorBefore: true, onSelect: () => ipc.unpinApp(app.id).then(onChanged, (e) => onError(errorMessage(e))) }
       : {
           id: "pin",
           label: t("apps.pin"),
           icon: Pin,
           separatorBefore: true,
           disabled: !app.exePath,
-          onSelect: () => app.exePath && ipc.pinApp(app.exePath, app.name, app.iconKey).then(onChanged, (e) => onError(errorMessage(e))),
+          onSelect: () => app.exePath && ipc.pinApp(app.exePath, app.name, app.iconKey, app.browserProfile).then(onChanged, (e) => onError(errorMessage(e))),
         },
   ];
 
@@ -266,6 +266,7 @@ function AppButton(props: {
         data-mag=""
         data-mag-label={app.name}
         data-app-id={app.id}
+        aria-label={app.name}
         className="lb-icon-btn lb-focus relative flex h-full shrink-0 flex-col items-center justify-center rounded-[12px]"
         style={{ width: "calc(var(--lb-icon) + 12px)", ...dragStyle }}
         title={app.windows.length === 1 ? app.windows[0].title : app.name}
@@ -522,7 +523,7 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
       const target = app && (app.pinnedPath ?? app.exePath);
       if (!app || !target || payload.paths.length === 0) return;
       setDrops((d) => ({ ...d, [app.id]: (d[app.id] ?? 0) + 1 }));
-      ipc.openFilesWith(target, payload.paths).catch((e) => setError(errorMessage(e)));
+      ipc.openFilesWith(target, payload.paths, app.browserProfile).catch((e) => setError(errorMessage(e)));
     });
     return () => void off.then((f) => f());
   }, [preview]);
@@ -559,7 +560,7 @@ export function PinnedRunningApps({ preview: previewProp }: WidgetProps) {
         {apps.length === 0 && <div className="whitespace-nowrap px-2 lb-muted">{t("apps.none")}</div>}
       </div>
       {hover && hovered && (
-        <WindowPreviewCard app={hovered} anchor={hover.rect} onPointerEnter={keepPreview} onPointerLeave={scheduleClose} onDone={dismissPreview} />
+        <WindowPreviewCard key={hovered.id} app={hovered} anchor={hover.rect} onPointerEnter={keepPreview} onPointerLeave={scheduleClose} onDone={dismissPreview} />
       )}
       <div className="lb-apps-sep mx-[calc(var(--lb-gap)+2px)] h-[55%] w-px shrink-0" style={{ background: "var(--lb-track)" }} aria-hidden />
     </div>

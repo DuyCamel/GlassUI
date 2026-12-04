@@ -1,10 +1,4 @@
-// Windows-taskbar-style hover previews above a running app icon: a frosted card with one live
-// thumbnail per open window (refreshed while open). Click a thumbnail -> that window to the front
-// (restored if minimized); hover × -> WM_CLOSE. The card slides between adjacent icons instead of
-// re-opening. A transparent bridge under the card keeps the pointer "inside" while crossing the gap
-// from the icon, since the dock window is click-through outside its hit regions.
-// Windows that are not minimized also get a live DWM thumbnail drawn by Windows over their box
-// (`set_live_thumbnails`), so video and typing move in real time; the PNG stays underneath as fallback.
+// DWM draws over PNG fallbacks using fixed geometry; it cannot follow CSS animations.
 
 import { Maximize2, Minus, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -34,6 +28,18 @@ const REFRESH_MS = 1500;
 /** Last previews per app, so reopening / sliding back shows thumbnails at once. */
 const cache = new Map<string, WindowPreview[]>();
 
+type LiveBoxes = Parameters<typeof ipc.setLiveThumbnails>[0];
+let liveRevision = 0;
+let liveUpdate = Promise.resolve();
+
+// Serialize native updates across card remounts and skip superseded positions.
+function syncLiveThumbnails(items: LiveBoxes) {
+  const revision = ++liveRevision;
+  liveUpdate = liveUpdate
+    .then(() => revision === liveRevision ? ipc.setLiveThumbnails(items) : undefined)
+    .catch(() => undefined);
+}
+
 export function WindowPreviewCard(props: {
   app: AppEntry;
   anchor: DOMRect;
@@ -46,12 +52,17 @@ export function WindowPreviewCard(props: {
   const position = useHub((s) => s.position);
   const ref = useRef<HTMLDivElement | null>(null);
   const [items, setItems] = useState<WindowPreview[]>(() => cache.get(app.id) ?? app.windows.map((w) => ({ ...w, thumbnail: null })));
-  const [left, setLeft] = useState<number | null>(null);
+  const [viewportWidth, setViewportWidth] = useState(window.innerWidth);
   useHitRegion(ref, true, true);
+
+  useEffect(() => {
+    const resize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, []);
 
   // Fresh thumbnails now and while the card stays open.
   useEffect(() => {
-    setItems(cache.get(app.id) ?? app.windows.map((w) => ({ ...w, thumbnail: null })));
     let alive = true;
     let timer = 0;
     const load = () => {
@@ -79,12 +90,9 @@ export function WindowPreviewCard(props: {
   }, [app.id]);
 
   const width = items.length * THUMB_W + Math.max(0, items.length - 1) * GAP + 2 * CARD_PAD + 2 * ITEM_PAD * items.length;
-  const maxWidth = window.innerWidth - 16;
+  const maxWidth = viewportWidth - 16;
   const cardWidth = Math.min(width, maxWidth);
-
-  useLayoutEffect(() => {
-    setLeft(clamp(anchor.left + anchor.width / 2 - cardWidth / 2, 8, window.innerWidth - cardWidth - 8));
-  }, [anchor, cardWidth]);
+  const left = clamp(anchor.left + anchor.width / 2 - cardWidth / 2, 8, viewportWidth - cardWidth - 8);
 
   // The magnifier's name label would sit under the card.
   useEffect(() => {
@@ -113,47 +121,48 @@ export function WindowPreviewCard(props: {
     void ipc.closeAppWindow(hwnd).catch(() => undefined);
   };
 
-  // Live thumbnails over the boxes that are fully visible (the strip scrolls when there are many windows),
-  // sent once the card's pop-in has settled. Unmount removes them all.
   const boxes = useRef(new Map<number, HTMLElement>());
   const liveKey = items.map((w) => `${w.hwnd}:${w.isMinimized ? 1 : 0}`).join(",");
-  useEffect(() => {
-    if (left === null) return;
+  useLayoutEffect(() => {
+    let frame = 0;
+    let previous = "";
     const send = () => {
       const card = ref.current?.querySelector(".lb-preview-card")?.getBoundingClientRect();
-      const out: [number, [number, number, number, number]][] = [];
+      const out: LiveBoxes = [];
       for (const w of items) {
         const el = boxes.current.get(w.hwnd);
         if (w.isMinimized || !el || !card) continue;
         const r = el.getBoundingClientRect();
-        if (r.left < card.left - 0.5 || r.right > card.right + 0.5) continue;
+        if (r.left < card.left - 0.5 || r.right > card.right + 0.5 || r.top < card.top - 0.5 || r.bottom > card.bottom + 0.5) continue;
         out.push([w.hwnd, [r.left, r.top, r.width, r.height]]);
       }
-      void ipc.setLiveThumbnails(out).catch(() => undefined);
+      const next = JSON.stringify([window.innerWidth, out]);
+      if (next !== previous) {
+        previous = next;
+        syncLiveThumbnails(out);
+      }
+      frame = requestAnimationFrame(send);
     };
-    const timer = window.setTimeout(send, 260);
-    const strip = ref.current?.querySelector(".lb-preview-card");
-    strip?.addEventListener("scroll", send, { passive: true });
+    send();
     return () => {
-      window.clearTimeout(timer);
-      strip?.removeEventListener("scroll", send);
+      cancelAnimationFrame(frame);
+      syncLiveThumbnails([]);
     };
-    // items is read through liveKey (thumbnail refreshes alone must not re-send).
+    // PNG refreshes alone do not change native geometry.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [liveKey, left]);
-  useEffect(() => () => void ipc.setLiveThumbnails([]).catch(() => undefined), []);
+  }, [liveKey, left, cardWidth, anchor.top, anchor.bottom, position]);
 
   const bottom = position === "bottom";
   const style: React.CSSProperties = bottom
-    ? { left: left ?? 0, bottom: window.innerHeight - anchor.top, paddingBottom: LIFT }
-    : { left: left ?? 0, top: anchor.bottom, paddingTop: LIFT };
+    ? { left, bottom: window.innerHeight - anchor.top, paddingBottom: LIFT }
+    : { left, top: anchor.bottom, paddingTop: LIFT };
 
   return createPortal(
     <div
       ref={ref}
       data-testid="window-preview"
       className="lb-preview fixed z-50"
-      style={{ ...style, width: cardWidth, visibility: left === null ? "hidden" : "visible" }}
+      style={{ ...style, width: cardWidth }}
       onPointerEnter={onPointerEnter}
       onPointerLeave={onPointerLeave}
       onPointerDown={(e) => e.stopPropagation()}
@@ -163,7 +172,7 @@ export function WindowPreviewCard(props: {
       <div
         role="group"
         aria-label={t("preview.label", { name: app.name })}
-        className={`lb-preview-card lb-noscroll flex overflow-x-auto ${bottom ? "lb-preview-up" : "lb-preview-down"}`}
+        className="lb-preview-card lb-noscroll flex overflow-x-auto"
         style={{ gap: GAP, padding: CARD_PAD, borderRadius: CARD_RADIUS }}
       >
         {items.map((w) => (

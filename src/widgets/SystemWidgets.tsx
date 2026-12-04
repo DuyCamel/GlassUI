@@ -30,7 +30,7 @@ import { useI18n, type Translate, type TranslationKey } from "../i18n";
 import { formatBytesPerSecond, formatGb, formatPercent } from "../lib/format";
 import { errorMessage, ipc } from "../lib/ipc";
 import { patchSettings, usePolled, usePreview, useSettings, useTelemetry } from "../lib/hooks";
-import type { SystemDetails, TelemetrySample, TopProcesses, WidgetProps } from "../types/winglass";
+import type { RadioStatus, SystemDetails, TelemetrySample, TopProcesses, WidgetProps } from "../types/winglass";
 
 // ---------------------------------------------------------------- quick toggles
 
@@ -68,30 +68,47 @@ export function useRadios() {
   const telemetry = useTelemetry();
   const { t } = useI18n();
   const preview = usePreview();
-  const [busy, setBusy] = useState<string | null>(null);
-  const [optimistic, setOptimistic] = useState<Record<string, boolean>>({});
-  const radios = telemetry[telemetry.length - 1]?.radios ?? { wifi: null, bluetooth: null, hotspot: null };
+  const [busy, setBusy] = useState<RadioKey | null>(null);
+  const [snapshot, setSnapshot] = useState<RadioStatus | null>(null);
+  const [optimistic, setOptimistic] = useState<Partial<Record<RadioKey, boolean>>>({});
+  const operation = useRef({ busy: false, version: 0 });
+  const radios = snapshot ?? telemetry[telemetry.length - 1]?.radios ?? { wifi: null, bluetooth: null, hotspot: null };
 
-  const state = (key: RadioKey) => (key in optimistic ? optimistic[key] : radios[key]);
+  useEffect(() => {
+    if (preview) return;
+    let alive = true;
+    const load = () => {
+      if (operation.current.busy) return;
+      const version = operation.current.version;
+      void ipc.getRadioStates().then((state) => {
+        if (alive && version === operation.current.version) setSnapshot(state);
+      }).catch(() => undefined);
+    };
+    load();
+    const timer = window.setInterval(load, 5000);
+    return () => { alive = false; window.clearInterval(timer); };
+  }, [preview]);
+
+  const state = (key: RadioKey) => optimistic[key] ?? radios[key];
 
   const toggle = async (key: RadioKey) => {
-    if (preview) return;
+    if (preview || operation.current.busy || state(key) === null) return;
     const next = !state(key);
+    operation.current.busy = true;
+    operation.current.version += 1;
     setBusy(key);
-    setOptimistic((o) => ({ ...o, [key]: next }));
+    setOptimistic({ [key]: next });
     try {
       if (key === "hotspot") await ipc.setHotspot(next);
       else await ipc.setRadio(key, next);
+      setSnapshot(await ipc.getRadioStates());
     } catch (err) {
+      try { setSnapshot(await ipc.getRadioStates()); } catch { /* Keep the last confirmed state. */ }
       void ipc.pushToast({ id: `toggle-${key}`, kind: "system", title: t("toggle.failed", { label: t(`toggle.${key}`) }), subtitle: errorMessage(err) });
     } finally {
+      operation.current.busy = false;
       setBusy(null);
-      // Let the next telemetry sample become the source of truth again.
-      window.setTimeout(() => setOptimistic((o) => {
-        const copy = { ...o };
-        delete copy[key];
-        return copy;
-      }), 3000);
+      setOptimistic({});
     }
   };
 

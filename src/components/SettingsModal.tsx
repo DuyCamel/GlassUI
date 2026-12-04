@@ -27,6 +27,7 @@ import {
   Search,
   Settings2,
   SlidersHorizontal,
+  Trees,
   Download,
   Upload,
   X,
@@ -40,13 +41,14 @@ import { AppIcon } from "./AppIcon";
 import { LiquidGlassToggle } from "./LiquidGlassToggle";
 import { PanelBackdrop, type BackdropState } from "./PanelBackdrop";
 import { MotionPresets, TintDrop } from "./SetupWizard";
+import { WallpaperTab } from "./WallpaperTab";
 import { LANGUAGES, useI18n, type TranslationKey } from "../i18n";
 import { TRANSLATIONS } from "../i18n/translations";
 import { smartFilter } from "../lib/smartSearch";
 import { CATEGORIES, WIDGETS, categoryLabel, getWidget, newInstance, sanitizeLayout, searchWidgets, widgetDescription, widgetName } from "../widgets/WidgetRegistry";
 import { STARTER_RECIPES, applyRecipeSettings, parseRecipe, recipeFrom, type Recipe } from "../lib/recipes";
 import { AI_PROVIDERS, useHub } from "../engine/DataHub";
-import { DEFAULT_FROST_LEVEL, GLASS_STYLE_ORDER, GLASS_STYLES, GLASS_TINT_ORDER, GLASS_TINTS, SIZE_ORDER, SIZES, THEMES, THEME_ORDER, activeGlassStyle } from "../engine/ThemeEngine";
+import { DEFAULT_FROST_LEVEL, GLASS_STYLE_ORDER, GLASS_STYLES, GLASS_TINT_ORDER, GLASS_TINTS, SIZE_ORDER, SIZES, THEME_SELECTION_ORDER, activeGlassStyle, resolveTheme, taskbarAppearanceForTheme } from "../engine/ThemeEngine";
 import { patchSettings, useSettings } from "../lib/hooks";
 import { clamp, formatPercent } from "../lib/format";
 import { broadcast, errorMessage, ipc, subscribe } from "../lib/ipc";
@@ -56,11 +58,17 @@ import { CitySearch } from "../widgets/WeatherWidget";
 import { PRAYER_METHODS, PrayerAlertControls, PrayerPlacePicker } from "../widgets/PrayerTimesWidget";
 import type { AccountStatus, AppEntry, AutomationSettings, Capability, Language, ProviderId, Settings, TaskbarMode } from "../types/winglass";
 
-type Tab = "general" | "appearance" | "widgets" | "modules" | "calendar" | "accounts" | "integrations" | "automations" | "advanced";
+type Tab = "general" | "appearance" | "wallpaper" | "widgets" | "modules" | "calendar" | "accounts" | "integrations" | "automations" | "advanced";
 
 const NAV: Array<{ group: TranslationKey; items: Array<{ id: Tab; label: TranslationKey; icon: LucideIcon }> }> = [
   { group: "settings.group.general", items: [{ id: "general", label: "settings.tab.general", icon: Settings2 }] },
-  { group: "settings.group.appearance", items: [{ id: "appearance", label: "settings.tab.appearance", icon: Palette }] },
+  {
+    group: "settings.group.appearance",
+    items: [
+      { id: "appearance", label: "settings.tab.appearance", icon: Palette },
+      { id: "wallpaper", label: "settings.tab.wallpaper", icon: Trees },
+    ],
+  },
   {
     group: "settings.group.widgets",
     items: [
@@ -110,6 +118,16 @@ const SETTING_INDEX: Array<{ tab: Tab; label: TranslationKey; hint?: Translation
   { tab: "appearance", label: "settings.dockHeight" },
   { tab: "appearance", label: "settings.glassTint", hint: "settings.glassTintHint" },
   { tab: "appearance", label: "settings.accent" },
+  { tab: "wallpaper", label: "wallpaper.title", hint: "wallpaper.subtitle" },
+  { tab: "wallpaper", label: "wallpaper.library" },
+  { tab: "wallpaper", label: "wallpaper.customize" },
+  { tab: "wallpaper", label: "wallpaper.speed" },
+  { tab: "wallpaper", label: "wallpaper.density" },
+  { tab: "wallpaper", label: "wallpaper.glow" },
+  { tab: "wallpaper", label: "wallpaper.fps", hint: "wallpaper.fpsHint" },
+  { tab: "wallpaper", label: "wallpaper.battery", hint: "wallpaper.batteryHint" },
+  { tab: "wallpaper", label: "wallpaper.saved" },
+  { tab: "wallpaper", label: "wallpaper.import", hint: "wallpaper.importHint" },
   { tab: "widgets", label: "settings.units" },
   { tab: "widgets", label: "settings.appsScope", hint: "settings.appsScopeHint" },
   { tab: "widgets", label: "settings.appsMax", hint: "settings.appsMaxHint" },
@@ -449,7 +467,8 @@ function GeneralTab({ s }: { s: Settings }) {
 
 function AppearanceTab({ s }: { s: Settings }) {
   const { t } = useI18n();
-  const glassTheme = THEMES[s.theme]?.usesGlassShader ?? false;
+  const appearance = useHub((h) => h.taskbarAppearance);
+  const glassTheme = resolveTheme(s.theme, appearance).usesGlassShader;
   const frostLevel = Math.round((s.glassFrostLevel ?? DEFAULT_FROST_LEVEL) * 100);
   const frostKey = frostLevel < 34 ? "frost.clear" : frostLevel < 67 ? "frost.balanced" : "frost.frosted";
   const frostName = t(frostKey);
@@ -485,11 +504,11 @@ function AppearanceTab({ s }: { s: Settings }) {
       </Section>
       <Section title={t("settings.glassCard")} description={t(`theme.${s.theme}.desc`)}>
         <div className="flex flex-wrap items-start gap-2 py-2" role="radiogroup" aria-label={t("settings.surface")}>
-          {THEME_ORDER.map((id) => {
-            const tokens = THEMES[id];
+          {THEME_SELECTION_ORDER.map((id) => {
+            const tokens = resolveTheme(id, appearance);
             const active = s.theme === id;
             return (
-              <button key={id} role="radio" aria-checked={active} className="lb-focus flex w-[82px] flex-col items-center gap-1.5 rounded-xl border-none bg-transparent p-0" onClick={() => update((x) => ({ ...x, theme: id }))}>
+              <button key={id} role="radio" aria-checked={active} data-testid={`theme-${id}`} className="lb-focus flex w-[82px] flex-col items-center gap-1.5 rounded-xl border-none bg-transparent p-0" onClick={() => update((x) => ({ ...x, theme: id }))}>
                 <span
                   className="block h-11 w-11 rounded-full"
                   style={{
@@ -557,10 +576,10 @@ function AppearanceTab({ s }: { s: Settings }) {
       </Section>
       <Section title={t("settings.surface")} description={t("settings.surfaceDesc")}>
         <Row label={t("sysmenu.ambiance")} hint={t("settings.ambianceHintUi")}>
-          <Toggle label={t("sysmenu.ambiance")} checked={s.musicAmbiance} onChange={(v) => update((x) => ({ ...x, musicAmbiance: v }))} />
+          <Toggle label={t("sysmenu.ambiance")} checked={s.musicAmbiance} onChange={(v) => update((x) => ({ ...x, theme: x.theme === "system" ? "liquid-glass" : x.theme, musicAmbiance: v }))} />
         </Row>
         <Row label={t("sysmenu.clear")} hint={t("settings.clearHint")}>
-          <Toggle label={t("sysmenu.clear")} checked={s.clearMode} onChange={(v) => update((x) => ({ ...x, clearMode: v }))} />
+          <Toggle label={t("sysmenu.clear")} checked={s.clearMode} onChange={(v) => update((x) => ({ ...x, theme: x.theme === "system" ? "liquid-glass" : x.theme, clearMode: v }))} />
         </Row>
         <Row label={t("settings.dockHeight")} hint={`${SIZES[s.size].height}px`}>
           <Segmented value={s.size} options={SIZE_ORDER.map((id) => ({ value: id, label: t(`size.${id}`) }))} onChange={(size) => update((x) => ({ ...x, size }))} />
@@ -576,7 +595,7 @@ function AppearanceTab({ s }: { s: Settings }) {
                 title={t(`tint.${id}`)}
                 className="lb-focus grid place-items-center rounded-full border-none p-[2px]"
                 style={{ background: "transparent", boxShadow: (s.glassTint ?? "clear") === id ? "0 0 0 2px var(--lb-accent)" : undefined }}
-                onClick={() => update((x) => ({ ...x, glassTint: id }))}
+                onClick={() => update((x) => ({ ...x, theme: x.theme === "system" ? "liquid-glass" : x.theme, glassTint: id }))}
               >
                 <TintDrop colors={GLASS_TINTS[id]} size={22} />
               </button>
@@ -584,7 +603,7 @@ function AppearanceTab({ s }: { s: Settings }) {
           </div>
         </Row>
         <Row label={t("settings.accent")}>
-          <input type="color" aria-label={t("settings.accent")} value={s.accent} onChange={(e) => update((x) => ({ ...x, accent: e.target.value }))} className="h-7 w-10 cursor-pointer rounded border-none bg-transparent" />
+          <input type="color" aria-label={t("settings.accent")} value={s.accent} onChange={(e) => update((x) => ({ ...x, theme: x.theme === "system" ? "liquid-glass" : x.theme, accent: e.target.value }))} className="h-7 w-10 cursor-pointer rounded border-none bg-transparent" />
         </Row>
       </Section>
     </Bento>
@@ -1456,6 +1475,7 @@ const APPEARANCE_DEFAULTS: Partial<Settings> = {
   theme: "liquid-glass",
   size: "medium",
   accent: "#0A84FF",
+  glassTint: "clear",
   glassFrostLevel: DEFAULT_FROST_LEVEL,
   clearMode: false,
   musicAmbiance: false,
@@ -1496,7 +1516,8 @@ export function SettingsModal() {
   const [saving, setSaving] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const searchRef = useRef<HTMLInputElement | null>(null);
-  const ambient = useAmbientColors(settings?.musicAmbiance ?? false);
+  const appearance = useHub((h) => taskbarAppearanceForTheme(h.settings?.theme ?? "liquid-glass", h.taskbarAppearance));
+  const ambient = useAmbientColors(!appearance && (settings?.musicAmbiance ?? false));
   // Dark clear glass over the live desktop behind the window (tokens: `.lgs` in index.css). White text
   // everywhere: PanelBackdrop smokes the glass more over bright desktops (`--g-dim` / `--g-veil`).
   const [backdrop, setBackdrop] = useState<BackdropState>("pending");
@@ -1572,21 +1593,21 @@ export function SettingsModal() {
     "--lb-amb-1": ambient[0] ?? "transparent",
     "--lb-amb-2": ambient[1] ?? ambient[0] ?? "transparent",
     "--lb-amb-3": ambient[2] ?? ambient[0] ?? "transparent",
-    "--set-accent": ambient[0] ?? "#60A5FA",
+    "--set-accent": appearance ? "var(--lb-accent)" : ambient[0] ?? settings?.accent ?? "#60A5FA",
     color: "var(--lb-text)",
     transition: "--lb-amb-1 900ms ease, --lb-amb-2 900ms ease, --lb-amb-3 900ms ease",
   } as CSSProperties;
 
   return (
     <div className="flex h-full w-full">
-      <div className="lgs relative flex h-full w-full overflow-hidden rounded-[20px]" style={rootStyle} data-ambient={ambient.length > 0 ? "on" : "off"} data-backdrop={backdrop}>
-        <PanelBackdrop onState={setBackdrop} />
+      <div className="lgs relative flex h-full w-full overflow-hidden rounded-[20px]" style={rootStyle} data-ambient={ambient.length > 0 ? "on" : "off"} data-backdrop={backdrop} data-system-appearance={appearance ? "true" : undefined}>
+        {(!appearance || (appearance.transparency && !appearance.highContrast)) && <PanelBackdrop onState={setBackdrop} />}
         {/* Smoke over the whole window (stronger over bright desktops), music colours from the top edge. */}
         <div
           aria-hidden
           className="pointer-events-none absolute inset-0"
           style={{
-            background:
+            background: appearance ? "var(--lb-menu)" :
               "linear-gradient(180deg in oklch, color-mix(in oklch, var(--lb-amb-1) 18%, transparent) 0%, color-mix(in oklch, var(--lb-amb-2) 8%, transparent) 38%, transparent 62%), rgb(6 8 12 / var(--g-veil))",
           }}
         />
@@ -1709,6 +1730,8 @@ export function SettingsModal() {
               <GeneralTab s={settings} />
             ) : tab === "appearance" ? (
               <AppearanceTab s={settings} />
+            ) : tab === "wallpaper" ? (
+              <WallpaperTab s={settings} />
             ) : tab === "widgets" ? (
               <WidgetsTab s={settings} />
             ) : tab === "modules" ? (
@@ -1726,8 +1749,8 @@ export function SettingsModal() {
             )}
           </div>
 
-          {/* floating action / status bar */}
-          <div
+          {/* The wallpaper has its own explicit Apply/status; its draft is not auto-saved. */}
+          {tab !== "wallpaper" && <div
             className="lgs-glass absolute bottom-3 start-2 end-4 flex items-center gap-3 rounded-full py-1.5 ps-1.5 pe-4"
           >
             <button
@@ -1746,7 +1769,7 @@ export function SettingsModal() {
               {saving ? <RefreshCw size={12} className="animate-spin" /> : <Check size={12} strokeWidth={2.8} />}
               {saving ? t("common.saving") : t("settings.allSaved")}
             </span>
-          </div>
+          </div>}
         </div>
       </div>
     </div>

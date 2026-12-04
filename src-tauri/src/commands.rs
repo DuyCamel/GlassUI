@@ -4,7 +4,6 @@
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
 use crate::AppState;
 use crate::graphics;
@@ -39,12 +38,36 @@ pub fn get_settings(state: State<'_, AppState>) -> Settings {
     state.settings.read().clone()
 }
 
-/// Replace the settings document and apply every side effect of what changed.
+/// Cached shell appearance; deliberately independent of the persisted settings document.
 #[tauri::command]
-pub fn update_settings(app: AppHandle, state: State<'_, AppState>, settings: Settings) -> Result<Settings, String> {
-    let previous = state.settings.read().clone();
-    settings.save(&state.db)?;
-    *state.settings.write() = settings.clone();
+pub fn get_taskbar_appearance() -> crate::win32::appearance::TaskbarAppearance {
+    crate::win32::appearance::latest()
+}
+
+// Serialize full-document commands INCLUDING their async/native side effects. The short write
+// guard below also makes persistence + replacement indivisible to the synchronous field setters.
+pub(crate) static SETTINGS_UPDATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn replace_settings(
+    current: &parking_lot::RwLock<Settings>,
+    replacement: &Settings,
+    persist: impl FnOnce(&Settings) -> Result<(), String>,
+) -> Result<Settings, String> {
+    let mut current = current.write();
+    let previous = current.clone();
+    persist(replacement)?;
+    *current = replacement.clone();
+    Ok(previous)
+}
+
+/// Replace the settings document and apply every side effect of what changed.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn update_settings(app: AppHandle, state: State<'_, AppState>, settings: Settings, apply_wallpaper: Option<bool>) -> Result<Settings, String> {
+    // Validate before persisting anything; every wallpaper value is bounded procedural data.
+    settings.wallpaper.validate()?;
+    let _updating = SETTINGS_UPDATE.lock().await;
+    // No parking_lot guard survives this synchronous helper or crosses an await.
+    let previous = replace_settings(&state.settings, &settings, |next| next.save(&state.db))?;
 
     if previous.taskbar_mode != settings.taskbar_mode {
         taskbar::apply(TaskbarMode::parse(&settings.taskbar_mode));
@@ -65,7 +88,7 @@ pub fn update_settings(app: AppHandle, state: State<'_, AppState>, settings: Set
     }
     crate::win32::os::set_eco_setting(settings.eco_mode);
     if previous.theme != settings.theme || previous.clear_mode != settings.clear_mode || previous.capture_visible != settings.capture_visible {
-        graphics::configure(&app, settings.uses_glass_capture(), settings.capture_visible);
+        graphics::configure(&app);
     }
     let providers_changed = serde_json::to_value(&previous.providers).ok() != serde_json::to_value(&settings.providers).ok();
     if previous.simulation != settings.simulation || providers_changed {
@@ -75,8 +98,26 @@ pub fn update_settings(app: AppHandle, state: State<'_, AppState>, settings: Set
         let handle = app.clone();
         tauri::async_runtime::spawn(async move { api_poller::refresh(&handle, "prayer").await });
     }
-    app.emit("settings:changed", &settings).map_err(|e| e.to_string())?;
-    Ok(settings)
+    // A renderer waiting for the new settings must never be blocked behind its own readiness.
+    // Broadcast before creation / waiting; ready and snapshot IPC do not take SETTINGS_UPDATE.
+    let authoritative = state.settings.read().clone();
+    app.emit("settings:changed", &authoritative).map_err(|e| e.to_string())?;
+    let apply_wallpaper = apply_wallpaper.unwrap_or(false) || previous.wallpaper.enabled != settings.wallpaper.enabled;
+    if apply_wallpaper {
+        if let Err(error) = crate::win32::wallpaper::apply(&app).await {
+            error.recover(&app).await;
+            return Err(error.reason);
+        }
+        if settings.wallpaper.enabled {
+            if let Err(error) = crate::win32::wallpaper::wait_ready(&app).await {
+                error.recover(&app).await;
+                return Err(error.reason);
+            }
+        }
+    }
+    crate::win32::wallpaper::refresh_pause(&app);
+    // Native recovery and synchronous field setters can run while creation/readiness yields.
+    Ok(state.settings.read().clone())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -101,6 +142,24 @@ pub fn overlay_ready(app: AppHandle, window: WebviewWindow) {
     // Win32 show + SetWindowPos belong on the main thread.
     let h = app.clone();
     let _ = app.run_on_main_thread(move || window_manager::mark_overlay_ready(&h, &label));
+}
+
+/// Only the calling wallpaper instance may request/attach its physical desktop layout.
+#[tauri::command]
+pub async fn wallpaper_snapshot(window: WebviewWindow) -> Result<crate::win32::wallpaper::WallpaperSnapshot, String> {
+    crate::win32::wallpaper::snapshot(window).await
+}
+
+/// The hidden wallpaper may appear only after every display painted the current layout revision.
+#[tauri::command]
+pub async fn wallpaper_ready(window: WebviewWindow, revision: u64) -> Result<crate::win32::wallpaper::WallpaperSnapshot, String> {
+    crate::win32::wallpaper::ready(window, revision).await
+}
+
+/// Renderer/WebGL failure must restore the static desktop, not exit the dock.
+#[tauri::command]
+pub async fn wallpaper_failed(window: WebviewWindow) -> Result<(), String> {
+    crate::win32::wallpaper::failed(window).await
 }
 
 #[tauri::command]
@@ -186,19 +245,19 @@ pub async fn toast_idle(app: AppHandle) {
 // Liquid glass
 // ---------------------------------------------------------------------------------------------
 
-/// `rect` = pill bounds in physical px relative to the dock window.
+/// `rect` = pill bounds in CSS px relative to the main dock's client area.
 #[tauri::command]
-pub fn set_glass_rect(window: WebviewWindow, rect: HitRect) -> Result<(), String> {
+pub fn set_glass_rect(window: WebviewWindow, rect: HitRect, css_width: f64) -> Result<(), String> {
+    if window.label() != "dock" {
+        return Ok(());
+    }
     let raw = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
-    let mut win = RECT::default();
-    unsafe { GetWindowRect(HWND(raw as *mut core::ffi::c_void), &mut win) }.map_err(|e| e.to_string())?;
-    let left = win.left + rect[0].round() as i32;
-    let top = win.top + rect[1].round() as i32;
+    let (origin, scale) = window_manager::client_mapping(raw, css_width).ok_or("dock client area unavailable")?;
     graphics::set_rect(RECT {
-        left,
-        top,
-        right: left + rect[2].round() as i32,
-        bottom: top + rect[3].round() as i32,
+        left: (origin.x as f64 + rect[0] * scale).round() as i32,
+        top: (origin.y as f64 + rect[1] * scale).round() as i32,
+        right: (origin.x as f64 + (rect[0] + rect[2]) * scale).round() as i32,
+        bottom: (origin.y as f64 + (rect[1] + rect[3]) * scale).round() as i32,
     });
     Ok(())
 }
@@ -266,16 +325,18 @@ fn save_pins(state: &AppState, pins: Vec<apps_enum::Pin>) -> Result<(), String> 
 
 /// Appends to the WinGlass pin list (dock order = list order); no-op if already pinned.
 #[tauri::command]
-pub async fn pin_app(state: State<'_, AppState>, target: String, name: String, icon_key: String) -> Result<(), String> {
-    let lookup = target.clone();
-    let exe = blocking(move || Ok(apps_enum::target_exe(&lookup))).await?;
+pub async fn pin_app(state: State<'_, AppState>, target: String, name: String, icon_key: String, browser_profile: Option<apps_enum::BrowserProfile>) -> Result<(), String> {
+    let pin = blocking(move || {
+        check_target(&target)?;
+        apps_enum::validate_browser_profile(&target, browser_profile.as_ref())?;
+        let exe = apps_enum::target_exe(&target);
+        let browser_profile = browser_profile.or_else(|| apps_enum::target_browser_profile(&target));
+        let icon_key = if icon_key.starts_with("hwnd:") { exe.clone().unwrap_or(icon_key) } else { icon_key };
+        Ok(apps_enum::Pin { target, name, icon_key, exe, browser_profile })
+    }).await?;
     let mut pins = apps_enum::pins();
-    let same = |p: &apps_enum::Pin| {
-        p.target.eq_ignore_ascii_case(&target)
-            || matches!((&p.exe, &exe), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
-    };
-    if !pins.iter().any(same) {
-        pins.push(apps_enum::Pin { target, name, icon_key, exe });
+    if !pins.iter().any(|p| p.same_app(&pin)) {
+        pins.push(pin);
     }
     save_pins(&state, pins)
 }
@@ -283,7 +344,7 @@ pub async fn pin_app(state: State<'_, AppState>, target: String, name: String, i
 #[tauri::command]
 pub fn unpin_app(state: State<'_, AppState>, target: String) -> Result<(), String> {
     let mut pins = apps_enum::pins();
-    pins.retain(|p| p.target != target);
+    pins.retain(|p| p.id() != target);
     save_pins(&state, pins)
 }
 
@@ -339,15 +400,20 @@ pub fn preview_window_animation(window: tauri::WebviewWindow, app: AppHandle) ->
 }
 
 #[tauri::command]
-pub async fn launch_app(path: String) -> Result<(), String> {
-    blocking(move || launch_checked(&path)).await
+pub async fn launch_app(path: String, browser_profile: Option<apps_enum::BrowserProfile>) -> Result<(), String> {
+    blocking(move || {
+        check_target(&path)?;
+        apps_enum::validate_browser_profile(&path, browser_profile.as_ref())?;
+        apps_enum::launch(&path, browser_profile)
+    }).await
 }
 
 /// Files dragged from Explorer onto a dock app icon: open them with that app.
 #[tauri::command]
-pub async fn open_files_with(path: String, files: Vec<String>) -> Result<(), String> {
+pub async fn open_files_with(path: String, files: Vec<String>, browser_profile: Option<apps_enum::BrowserProfile>) -> Result<(), String> {
     blocking(move || {
         check_target(&path)?;
+        apps_enum::validate_browser_profile(&path, browser_profile.as_ref())?;
         if path.to_ascii_lowercase().ends_with(".url") {
             return Err("internet shortcuts cannot open files".into());
         }
@@ -357,14 +423,9 @@ pub async fn open_files_with(path: String, files: Vec<String>) -> Result<(), Str
         if let Some(bad) = files.iter().find(|f| !app_search::is_local_path(f) || f.contains('"') || !std::path::Path::new(f).exists()) {
             return Err(format!("{bad} is not an existing local path"));
         }
-        apps_enum::open_files_with(&path, files)
+        apps_enum::open_files_with(&path, files, browser_profile)
     })
     .await
-}
-
-fn launch_checked(path: &str) -> Result<(), String> {
-    check_target(path)?;
-    apps_enum::launch(path)
 }
 
 fn check_target(path: &str) -> Result<(), String> {
@@ -553,6 +614,11 @@ pub async fn media_open_source() -> Result<String, String> {
 pub fn get_screen_time(state: State<'_, AppState>, day: Option<String>) -> Result<ScreenTimeDay, String> {
     let day = day.unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
     state.db.screen_time_day(&day).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_radio_states() -> Result<telemetry::RadioStatus, String> {
+    blocking(telemetry::get_radio_states).await
 }
 
 #[tauri::command]
@@ -927,6 +993,50 @@ pub fn clear_done_todos(state: State<'_, AppState>, list: String) -> Result<Vec<
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn settings_replacements_serialize_snapshot_persistence_and_yielding_effects() {
+        use parking_lot::{Mutex, RwLock};
+        let current = RwLock::new(Settings::default());
+        let persisted = Mutex::new(Settings::default());
+        let effects = Mutex::new(Vec::new());
+        let apply = |name: &'static str| {
+            let current = &current;
+            let persisted = &persisted;
+            let effects = &effects;
+            async move {
+                let _command = SETTINGS_UPDATE.lock().await;
+                let replacement = Settings { language: name.into(), ..Settings::default() };
+                let previous = replace_settings(current, &replacement, |next| {
+                    // Synchronous setters cannot get between the DB save and in-memory replace.
+                    assert!(current.try_write().is_none());
+                    *persisted.lock() = next.clone();
+                    Ok(())
+                }).unwrap();
+                effects.lock().push(format!("{}->{name}", previous.language));
+                tokio::task::yield_now().await; // model WebView2 creation in update_settings
+                assert_eq!(current.read().language, name);
+                assert_eq!(persisted.lock().language, name);
+                effects.lock().push(name.into());
+            }
+        };
+        tokio::join!(apply("first"), apply("second"));
+        let effects = effects.lock();
+        assert_eq!(effects[1], "first");
+        assert_eq!(effects[2], "first->second");
+        assert_eq!(effects[3], "second");
+        assert_eq!(current.read().language, "second");
+        assert_eq!(persisted.lock().language, "second");
+    }
+
+    #[test]
+    fn settings_replacement_persistence_failure_leaves_memory_unchanged() {
+        let current = parking_lot::RwLock::new(Settings::default());
+        let before = current.read().language.clone();
+        let replacement = Settings { language: "replacement".into(), ..Settings::default() };
+        assert!(replace_settings(&current, &replacement, |_| Err("test save failure".into())).is_err());
+        assert_eq!(current.read().language, before);
+    }
+
     #[test]
     fn volume_widget_is_added_once_before_the_clock() {
         let mut layout: Vec<Value> = serde_json::from_str(r#"[{"instanceId":"a","widgetId":"apps","span":"auto"},{"instanceId":"c","widgetId":"clock","span":"1x1"}]"#).unwrap();
@@ -1160,13 +1270,14 @@ pub async fn end_hung_app(pid: u32) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn launch_app_admin(path: String) -> Result<(), String> {
+pub async fn launch_app_admin(path: String, browser_profile: Option<apps_enum::BrowserProfile>) -> Result<(), String> {
     blocking(move || {
         check_target(&path)?;
+        apps_enum::validate_browser_profile(&path, browser_profile.as_ref())?;
         if path.to_ascii_lowercase().ends_with(".url") {
             return Err("internet shortcuts cannot run as administrator".into());
         }
-        apps_enum::launch_elevated(&path)
+        apps_enum::launch_elevated(&path, browser_profile)
     })
     .await
 }

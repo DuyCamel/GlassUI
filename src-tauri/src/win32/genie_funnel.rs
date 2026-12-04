@@ -253,8 +253,7 @@ pub struct Funnel {
     win: Rf,
     icon: Rf,
     snap: Arc<Snap>,
-    /// Rows [top, bottom) drawn last frame: only those (plus the new ones) are cleared.
-    drawn: std::cell::Cell<(i32, i32)>,
+    drawn: std::cell::Cell<RECT>,
 }
 
 impl Funnel {
@@ -287,7 +286,7 @@ impl Funnel {
             )
             .ok()?
         };
-        Some(Funnel { hwnd, dib, origin: (l, t), size: (w, h), win, icon, snap, drawn: std::cell::Cell::new((0, h)) })
+        Some(Funnel { hwnd, dib, origin: (l, t), size: (w, h), win, icon, snap, drawn: std::cell::Cell::new(RECT { left: 0, top: 0, right: w, bottom: h }) })
     }
 
     /// Shows the window and waits for the composition that puts it on screen, so whatever the caller
@@ -303,13 +302,13 @@ impl Funnel {
         let (w, h) = self.size;
         let (ox, oy) = (self.origin.0 as f32, self.origin.1 as f32);
         let buf = unsafe { std::slice::from_raw_parts_mut(self.dib.bits, (w * h) as usize) };
-        let (prev_t, prev_b) = self.drawn.get();
-        for row in prev_t.max(0)..prev_b.min(h) {
-            buf[(row * w) as usize..((row + 1) * w) as usize].fill(0);
+        let previous = self.drawn.get();
+        for row in previous.top..previous.bottom {
+            buf[(row * w + previous.left) as usize..(row * w + previous.right) as usize].fill(0);
         }
         let shape = Shape::at(self.win, self.icon, p);
         let base = &self.snap.levels[0];
-        let (mut top, mut bottom) = (h, 0);
+        let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
         if let Some((span_t, span_b)) = span(&shape) {
             // Source rows per screen row (the whole window is squeezed into / stretched over the span).
             let squeeze_v = base.h as f32 / (span_b - span_t);
@@ -326,6 +325,13 @@ impl Funnel {
                 if r - l < 0.25 {
                     continue;
                 }
+                let x0 = (l.floor() as i32).clamp(0, w);
+                let x1 = (r.ceil() as i32).clamp(0, w);
+                if x0 >= x1 {
+                    continue;
+                }
+                left = left.min(x0);
+                right = right.max(x1);
                 top = top.min(row);
                 bottom = bottom.max(row + 1);
                 let squeeze_h = base.w as f32 / (r - l);
@@ -333,9 +339,9 @@ impl Funnel {
                 draw_row(&self.snap, line, v, l, r, squeeze_h.max(squeeze_v), cover_y);
             }
         }
-        self.drawn.set((top, bottom.max(top)));
-        let dirty = RECT { left: 0, top: prev_t.min(top).max(0), right: w, bottom: prev_b.max(bottom).min(h) };
-        self.present(opacity(p), (dirty.bottom > dirty.top).then_some(dirty));
+        let current = RECT { left, top, right, bottom };
+        self.drawn.set(current);
+        self.present(opacity(p), dirty_union(previous, current));
     }
 
     /// Pushes the bitmap (only `dirty` rows re-read) with a constant `alpha` over its per-pixel alpha.
@@ -377,40 +383,101 @@ impl Funnel {
     }
 }
 
-/// One destination row: source row `v` (fraction from the top) stretched over [l, r) (bitmap px),
-/// from the mip level matching `squeeze` (source px per screen px), bilinear inside it, with
-/// fractional coverage on the curved sides and `cover_y` for the top / bottom rows. Premultiplied.
-fn draw_row(snap: &Snap, line: &mut [u32], v: f32, l: f32, r: f32, squeeze: f32, cover_y: f32) {
-    let lv = (squeeze.max(1.0).log2() as usize).min(snap.levels.len() - 1);
-    let level = &snap.levels[lv];
-    let sy = (v * level.h as f32 - 0.5).clamp(0.0, (level.h - 1) as f32);
-    let y0 = sy as usize;
-    let fy = ((sy - y0 as f32) * 256.0) as u32;
-    let row0 = &level.px[y0 * level.w..][..level.w];
-    let row1 = &level.px[(y0 + 1).min(level.h - 1) * level.w..][..level.w];
-    let step = level.w as f32 / (r - l);
-    let (x0, x1) = ((l.floor() as i32).max(0), (r.ceil() as i32).min(line.len() as i32));
-    // Source x in 16.16 fixed point, stepped per pixel (no float work in the loop but at the edges).
-    let mut sx = (((x0 as f32 + 0.5 - l) * step - 0.5) * 65536.0) as i64;
-    let inc = (step * 65536.0) as i64;
-    let max = ((level.w - 1) as i64) << 16;
-    let last = level.w - 1;
-    for x in x0..x1 {
-        let c = sx.clamp(0, max);
-        sx += inc;
+fn dirty_union(a: RECT, b: RECT) -> Option<RECT> {
+    match (a.right > a.left && a.bottom > a.top, b.right > b.left && b.bottom > b.top) {
+        (true, true) => Some(RECT { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) }),
+        (true, false) => Some(a),
+        (false, true) => Some(b),
+        (false, false) => None,
+    }
+}
+
+fn mip_levels(squeeze: f32, count: usize) -> (usize, usize, u32) {
+    let lod = squeeze.max(1.0).log2().min((count - 1) as f32);
+    let level = lod as usize;
+    // Blend only near a mip boundary to avoid doubling sampling work throughout the animation.
+    let t = ((lod - level as f32) * 2.0 - 1.0).clamp(0.0, 1.0);
+    let blend = (t * t * (3.0 - 2.0 * t) * 256.0).round() as u32;
+    (level, (level + 1).min(count - 1), blend)
+}
+
+struct RowSampler<'a> {
+    row0: &'a [u32],
+    row1: &'a [u32],
+    fy: u32,
+    x: i64,
+    step: i64,
+    last: usize,
+}
+
+impl<'a> RowSampler<'a> {
+    fn new(level: &'a Level, v: f32, l: f32, r: f32, x0: i32) -> Self {
+        let sy = (v * level.h as f32 - 0.5).clamp(0.0, (level.h - 1) as f32);
+        let y0 = sy as usize;
+        let step = level.w as f32 / (r - l);
+        Self {
+            row0: &level.px[y0 * level.w..][..level.w],
+            row1: &level.px[(y0 + 1).min(level.h - 1) * level.w..][..level.w],
+            fy: ((sy - y0 as f32) * 256.0) as u32,
+            x: (((x0 as f32 + 0.5 - l) * step - 0.5) * 65536.0) as i64,
+            step: (step * 65536.0) as i64,
+            last: level.w - 1,
+        }
+    }
+
+    #[inline]
+    fn next(&mut self) -> u32 {
+        let c = self.x.clamp(0, (self.last as i64) << 16);
+        self.x += self.step;
         let i = (c >> 16) as usize;
-        let j = (i + 1).min(last);
+        let j = (i + 1).min(self.last);
         let fx = ((c >> 8) & 0xFF) as u32;
-        let top = mix(row0[i], row0[j], fx);
-        let px = if fy == 0 { top } else { mix(top, mix(row1[i], row1[j], fx), fy) } | 0xFF00_0000;
-        // Partial coverage only on the curved sides (first / last pixel) and the top / bottom rows.
-        let cover = if x == x0 || x == x1 - 1 {
-            let xf = x as f32;
-            ((xf + 1.0).min(r) - xf.max(l)).clamp(0.0, 1.0) * cover_y
-        } else {
-            cover_y
-        };
-        line[x as usize] = if cover >= 0.999 { px } else { premultiply(px, cover) };
+        let top = mix(self.row0[i], self.row0[j], fx);
+        if self.fy == 0 { top } else { mix(top, mix(self.row1[i], self.row1[j], fx), self.fy) }
+    }
+}
+
+fn draw_row(snap: &Snap, line: &mut [u32], v: f32, l: f32, r: f32, squeeze: f32, cover_y: f32) {
+    let (x0, x1) = ((l.floor() as i32).clamp(0, line.len() as i32), (r.ceil() as i32).clamp(0, line.len() as i32));
+    if x0 >= x1 {
+        return;
+    }
+    let (level, next, blend) = mip_levels(squeeze, snap.levels.len());
+    let mut sample = RowSampler::new(&snap.levels[if blend == 256 { next } else { level }], v, l, r, x0);
+    let dst = &mut line[x0 as usize..x1 as usize];
+    if blend > 0 && blend < 256 {
+        let mut next = RowSampler::new(&snap.levels[next], v, l, r, x0);
+        for px in dst.iter_mut() {
+            *px = mix(sample.next(), next.next(), blend) | 0xFF00_0000;
+        }
+    } else if sample.fy == 0
+        && sample.step == 65536
+        && sample.x >= 0
+        && sample.x & 0xFFFF == 0
+        && (sample.x >> 16) as usize + dst.len() <= sample.row0.len()
+    {
+        let from = (sample.x >> 16) as usize;
+        dst.copy_from_slice(&sample.row0[from..from + dst.len()]);
+    } else {
+        for px in dst.iter_mut() {
+            *px = sample.next() | 0xFF00_0000;
+        }
+    }
+    let last = dst.len() - 1;
+    if cover_y < 0.999 && last > 1 {
+        for px in &mut dst[1..last] {
+            *px = premultiply(*px, cover_y);
+        }
+    }
+    let left = (((x0 + 1) as f32).min(r) - (x0 as f32).max(l)).clamp(0.0, 1.0) * cover_y;
+    if left < 0.999 {
+        dst[0] = premultiply(dst[0], left);
+    }
+    if last > 0 {
+        let right = ((x1 as f32).min(r) - ((x1 - 1) as f32).max(l)).clamp(0.0, 1.0) * cover_y;
+        if right < 0.999 {
+            dst[last] = premultiply(dst[last], right);
+        }
     }
 }
 
@@ -535,6 +602,62 @@ mod tests {
     }
 
     #[test]
+    fn native_size_rows_preserve_the_snapshot_pixels() {
+        let px: Vec<u32> = (0..16 * 16).map(|i| 0xFF00_0000 | i).collect();
+        let snap = Snap::new(16, 16, px.clone());
+        let mut line = [0u32; 20];
+        draw_row(&snap, &mut line, 8.5 / 16.0, 2.0, 18.0, 1.0, 1.0);
+        assert_eq!(&line[2..18], &px[8 * 16..9 * 16]);
+        assert_eq!(&line[..2], &[0, 0]);
+        assert_eq!(&line[18..], &[0, 0]);
+    }
+
+    #[test]
+    fn mip_transitions_do_not_pop_at_power_of_two_scales() {
+        let mut px = vec![0xFF00_0000; 32 * 32];
+        px[16 * 32 + 16] = 0xFFFF_FFFF;
+        let snap = Snap::new(32, 32, px);
+        for boundary in [2.0f32, 4.0] {
+            let mut before = [0u32; 8];
+            let mut after = [0u32; 8];
+            draw_row(&snap, &mut before, 0.5, 0.0, 8.0, boundary - 0.001, 1.0);
+            draw_row(&snap, &mut after, 0.5, 0.0, 8.0, boundary + 0.001, 1.0);
+            for (a, b) in before.into_iter().zip(after) {
+                for shift in [0, 8, 16, 24] {
+                    assert!((((a >> shift) & 255) as i32 - ((b >> shift) & 255) as i32).abs() <= 1);
+                }
+            }
+        }
+        assert_eq!(mip_levels(1.0, 3), (0, 1, 0));
+        assert_eq!(mip_levels(8.0, 3), (2, 2, 0));
+    }
+
+    #[test]
+    fn dirty_rect_keeps_old_pixels_and_ignores_empty_frames() {
+        let a = RECT { left: 10, top: 20, right: 800, bottom: 600 };
+        let b = RECT { left: 500, top: 400, right: 550, bottom: 700 };
+        let dirty = dirty_union(a, b).unwrap();
+        assert_eq!((dirty.left, dirty.top, dirty.right, dirty.bottom), (10, 20, 800, 700));
+        let empty = RECT { left: 1000, top: 1000, right: 0, bottom: 0 };
+        let dirty = dirty_union(a, empty).unwrap();
+        assert_eq!((dirty.left, dirty.top, dirty.right, dirty.bottom), (10, 20, 800, 600));
+        assert!(dirty_union(empty, empty).is_none());
+    }
+
+    #[test]
+    fn sampling_covers_single_pixels_and_clipped_edges() {
+        let snap = Snap::new(16, 16, vec![0xFFFF_FFFF; 16 * 16]);
+        let mut line = [0u32; 4];
+        draw_row(&snap, &mut line, 0.5, 1.25, 1.75, 1.0, 0.5);
+        assert_eq!(line, [0, 0x3F3F_3F3F, 0, 0]);
+        let mut line = [0u32; 4];
+        draw_row(&snap, &mut line, 0.5, -2.0, 6.0, 1.0, 1.0);
+        assert_eq!(line, [0xFFFF_FFFF; 4]);
+        draw_row(&snap, &mut line, 0.5, 8.0, 9.0, 1.0, 1.0);
+        assert_eq!(line, [0xFFFF_FFFF; 4]);
+    }
+
+    #[test]
     fn snapshots_are_reused_only_at_the_same_size() {
         let snap = Snap::sample(800, 600, 0xFF0A_84FF);
         assert!(snap.fits(WIN));
@@ -646,10 +769,14 @@ mod live {
         let snap = Snap::sample(1920, 1032, 0xFF0A_84FF);
         println!("FUNNEL snapshot + mips {:.2} ms", start.elapsed().as_secs_f64() * 1000.0);
         let funnel = Funnel::new(win, icon, snap).expect("funnel");
-        let (n, start) = (120, Instant::now());
-        for k in 0..n {
-            funnel.frame(k as f32 / n as f32);
+        let mut costs = Vec::with_capacity(120);
+        for k in 0..120 {
+            let start = Instant::now();
+            funnel.frame(k as f32 / 119.0);
+            costs.push(start.elapsed().as_secs_f64() * 1000.0);
         }
-        println!("FUNNEL avg frame {:.2} ms", start.elapsed().as_secs_f64() * 1000.0 / n as f64);
+        let avg = costs.iter().sum::<f64>() / costs.len() as f64;
+        costs.sort_by(f64::total_cmp);
+        println!("FUNNEL frame avg {avg:.2} ms, p95 {:.2} ms, max {:.2} ms", costs[113], costs[119]);
     }
 }

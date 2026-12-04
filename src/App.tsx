@@ -4,12 +4,13 @@
 
 import { lazy, Suspense, useEffect } from "react";
 import { AutomationEngine } from "./engine/AutomationEngine";
-import { startHub } from "./engine/DataHub";
+import { getHub, setHub, startHub, useHub } from "./engine/DataHub";
 import { applyTheme } from "./engine/ThemeEngine";
 import { I18nProvider, normalizeLang } from "./i18n";
 import { isMiniPlayerDetached, MiniPlayer } from "./widgets/MediaController";
 import { useSettings } from "./lib/hooks";
-import { broadcast, ipc, subscribe } from "./lib/ipc";
+import { broadcast, ipc, on, subscribe } from "./lib/ipc";
+import type { TaskbarAppearance } from "./types/winglass";
 
 // One chunk per window: each WebView2 renderer parses and keeps only the code it shows (the toast
 // window no longer carries Settings, the widget registry or the motion studio).
@@ -31,13 +32,51 @@ export function currentWindow(): WindowKind {
   return "dock";
 }
 
+/** One listener per window, including on-demand windows. No registry queries or polling in JS. */
+export function startTaskbarAppearanceSync(): () => void {
+  // The browser preview keeps manual themes and never attempts native IPC.
+  if (!("__TAURI_INTERNALS__" in window || "__TAURI__" in window)) return () => {};
+  let alive = true;
+  let unlisten: (() => void) | null = null;
+  const accept = (appearance: TaskbarAppearance) => {
+    if (!alive) return;
+    // Read the live hub, not the render closure: a newer event can beat the cached getter.
+    const current = getHub().taskbarAppearance;
+    if (current && appearance.revision <= current.revision) return;
+    setHub({ taskbarAppearance: appearance });
+  };
+  void (async () => {
+    try {
+      // Register first so a change between registration and the getter cannot be lost.
+      const off = await on("taskbar:appearance-changed", accept);
+      if (!alive) {
+        off();
+        return;
+      }
+      unlisten = off;
+      accept(await ipc.getTaskbarAppearance());
+    } catch {
+      // Browser/older backend fallback; a working event listener remains active if the getter fails.
+    }
+  })();
+  return () => {
+    alive = false;
+    unlisten?.();
+    unlisten = null;
+  };
+}
+
 function useThemeSync(): void {
   const settings = useSettings();
+  const appearance = useHub((s) => s.taskbarAppearance);
+  useEffect(startTaskbarAppearanceSync, []);
   useEffect(() => {
-    if (settings) applyTheme(settings.theme, settings.size, settings.accent);
+    if (settings || appearance) applyTheme(settings?.theme ?? "liquid-glass", settings?.size ?? "medium", settings?.accent ?? "#0a84ff", appearance);
+  }, [settings?.theme, settings?.size, settings?.accent, appearance]);
+  useEffect(() => {
     // « Mode économie »: CSS holds looping decorations still (index.css `html[data-eco]`).
     if (settings) document.documentElement.dataset.eco = String(settings.ecoMode);
-  }, [settings]);
+  }, [settings?.ecoMode]);
 }
 
 function DockWindow() {

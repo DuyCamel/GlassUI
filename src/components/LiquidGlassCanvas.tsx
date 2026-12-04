@@ -122,6 +122,7 @@ uniform float u_refract;      // inward rim displacement, device px
 uniform float u_clarity;      // 0..1, sharp desktop share at the rim
 uniform float u_rim;          // specular strength
 uniform float u_pure;         // 1 = pure black body (Pure OLED Black)
+uniform float u_system;       // Windows taskbar surface is the authoritative tint
 uniform float u_vibrancy;     // saturation boost
 uniform float u_lum;          // eased mean luminance behind the pill, 0..1
 uniform float u_hoverActive;  // 0..1 envelope
@@ -238,9 +239,11 @@ void main() {
   // text stays legible over a white window; a faint lift keeps the pane visible on pitch black.
   // (Halved for clarity: a white window greys the glass a little, never into opaque plastic.)
   // Clear Apple-style glass: a thin dark veil only where legibility needs it, then a faint white lift.
-  float veil = clamp(0.26 * u_tint.a + 0.07 * smoothstep(0.35, 0.95, u_lum) + 0.04 * smoothstep(0.55, 0.98, luma), 0.0, 0.9);
+  float veil = u_system > 0.5
+    ? clamp(u_tint.a, 0.0, 1.0)
+    : clamp(0.26 * u_tint.a + 0.07 * smoothstep(0.35, 0.95, u_lum) + 0.04 * smoothstep(0.55, 0.98, luma), 0.0, 0.9);
   col = mix(col, u_tint.rgb, veil);
-  col = mix(col, vec3(1.0), 0.02 + 0.2 * u_tint.a);
+  if (u_system < 0.5) col = mix(col, vec3(1.0), 0.02 + 0.2 * u_tint.a);
 
   // Chosen glass tint (Settings / Setup Wizard swatches): coloured glass over the whole body, under
   // the highlights so the rim stays crisp. The backdrop shows through as a colour filter (multiply
@@ -588,6 +591,7 @@ class GlassRenderer {
     gl.uniform1f(u("u_clarity"), frost.clarity);
     gl.uniform1f(u("u_rim"), frost.rim);
     gl.uniform1f(u("u_pure"), frost.pure ?? 0);
+    gl.uniform1f(u("u_system"), frost.system ? 1 : 0);
     gl.uniform1f(u("u_vibrancy"), frost.vibrancy);
     gl.uniform1f(u("u_lum"), Math.max(0, lum));
     gl.uniform1f(u("u_hoverActive"), hover.active * this.bulge);
@@ -755,14 +759,22 @@ export function LiquidGlassCanvas(props: {
 
     const host = canvas.parentElement;
     const mirrorLuminance = () => {
-      // 0 = white foreground, 1 = dark ink (index.css mixes the text / icon colours with it).
-      const boost = ink.toFixed(3);
-      if (host && boost !== boostCss) {
-        boostCss = boost;
-        host.style.setProperty("--glass-contrast-boost", boost);
+      if (!host) return;
+      if (frostRef.current.system) {
+        if (boostCss) {
+          host.style.removeProperty("--glass-contrast-boost");
+          boostCss = "";
+        }
+      } else {
+        // 0 = white foreground, 1 = dark ink (index.css mixes the text / icon colours with it).
+        const boost = ink.toFixed(3);
+        if (boost !== boostCss) {
+          boostCss = boost;
+          host.style.setProperty("--glass-contrast-boost", boost);
+        }
       }
       const css = lum.toFixed(2);
-      if (!host || css === lumCss) return;
+      if (css === lumCss) return;
       lumCss = css;
       host.style.setProperty("--lb-glass-lum", css);
       host.dataset.glassBright = lum > 0.62 ? "true" : "false";

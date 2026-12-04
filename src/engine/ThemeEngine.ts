@@ -1,6 +1,6 @@
-// 5 surface themes + 3 size presets, applied as CSS custom properties on <html>.
+// WinGlass themes, optional native taskbar appearance, and size/optics tokens.
 
-import type { GlassTint, SizePreset, SizeTokens, ThemeId, ThemeTokens } from "../types/winglass";
+import type { GlassTint, RGB, SizePreset, SizeTokens, TaskbarAppearance, ThemeId, ThemeSelection, ThemeTokens } from "../types/winglass";
 
 export const THEMES: Record<ThemeId, ThemeTokens> = {
   // iOS Liquid Glass (default): the shader refracts the live desktop through a curved, clear lens.
@@ -99,6 +99,104 @@ export const THEMES: Record<ThemeId, ThemeTokens> = {
   },
 };
 
+/** Relative sRGB luminance; shared by surface and filled-control contrast choices. */
+function luminance(rgb: RGB): number {
+  const linear = rgb.map((v) => {
+    const c = v / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return linear[0] * 0.2126 + linear[1] * 0.7152 + linear[2] * 0.0722;
+}
+
+function contrast(a: RGB, b: RGB): number {
+  const x = luminance(a);
+  const y = luminance(b);
+  return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+}
+
+const BLACK: RGB = [0, 0, 0];
+const WHITE: RGB = [255, 255, 255];
+const rgbHex = (rgb: RGB): string => `#${rgb.map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+const readableText = (rgb: RGB): RGB => contrast(rgb, BLACK) >= contrast(rgb, WHITE) ? BLACK : WHITE;
+const mixRgb = (a: RGB, b: RGB, amount: number): RGB => a.map((v, i) => Math.round(v + (b[i] - v) * amount)) as RGB;
+
+export interface TaskbarPalette {
+  scheme: "light" | "dark";
+  surface: RGB;
+  text: RGB;
+  accent: RGB;
+  accentText: RGB;
+  transparency: boolean;
+  highContrast: boolean;
+}
+
+/** No app-light-mode or legacy theme colours: this is Windows' SYSTEM/taskbar palette. */
+export function taskbarPalette(appearance: TaskbarAppearance): TaskbarPalette {
+  const hc = appearance.highContrast;
+  if (hc) {
+    return {
+      scheme: luminance(hc.background) > 0.179 ? "light" : "dark",
+      surface: hc.background,
+      text: hc.foreground,
+      accent: hc.highlight,
+      accentText: hc.highlightText,
+      transparency: false,
+      highContrast: true,
+    };
+  }
+  // Windows does not accent a light taskbar, even if an old ColorPrevalence value remains set.
+  const surface: RGB = !appearance.light && appearance.colorPrevalence ? appearance.accent : appearance.light ? [243, 243, 243] : [32, 32, 32];
+  return {
+    scheme: appearance.light ? "light" : "dark",
+    surface,
+    text: readableText(surface),
+    accent: appearance.accent,
+    accentText: readableText(appearance.accent),
+    transparency: appearance.transparency,
+    highContrast: false,
+  };
+}
+
+export function taskbarAppearanceForTheme(theme: ThemeSelection, appearance: TaskbarAppearance | null): TaskbarAppearance | null {
+  return theme === "system" || appearance?.highContrast ? appearance : null;
+}
+
+/** Resolve without touching the DOM; missing native state retains the manual browser fallback. */
+export function resolveTheme(themeId: ThemeSelection, appearance: TaskbarAppearance | null = null): ThemeTokens {
+  appearance = taskbarAppearanceForTheme(themeId, appearance);
+  const manual = THEMES[themeId as ThemeId] ?? THEMES["liquid-glass"];
+  if (!appearance) return manual;
+  const p = taskbarPalette(appearance);
+  const surface = rgbHex(p.surface);
+  const text = rgbHex(p.text);
+  const edge = rgbHex(mixRgb(p.surface, p.text, 0.18));
+  // Opaque colours also work when Transparency Effects is off; live glass uses this same palette.
+  // A mid-luminance accent may only barely clear 4.5:1: never wash its cards into illegibility.
+  const hoverCandidate = mixRgb(p.surface, p.text, 0.07);
+  const hover = contrast(hoverCandidate, p.text) >= 4.5 ? hoverCandidate : p.surface;
+  const secondary = mixRgb(p.surface, p.text, 0.78);
+  const muted = contrast(secondary, hover) >= 4.5 ? secondary : p.text;
+  return {
+    id: manual.id,
+    scheme: p.scheme,
+    surface,
+    border: `1px solid ${p.highContrast ? text : edge}`,
+    card: surface,
+    cardBorder: p.highContrast ? text : edge,
+    cardHover: p.highContrast ? surface : rgbHex(hover),
+    text,
+    muted: p.highContrast ? text : rgbHex(muted),
+    faint: p.highContrast ? text : rgbHex(muted),
+    track: p.highContrast ? text : edge,
+    backdrop: p.transparency ? "blur(20px) saturate(115%)" : "none",
+    menu: surface,
+    shadow: p.highContrast ? "none" : p.scheme === "light" ? "0 8px 28px rgb(0 0 0 / 0.12)" : "0 10px 36px rgb(0 0 0 / 0.3)",
+    usesGlassShader: p.transparency,
+    accent: rgbHex(p.accent),
+    accentText: rgbHex(p.accentText),
+  };
+}
+
 /** Glass tint swatches, fed to the shader as its ambient palette (dominant, mid, far end). Clear = none. */
 export const GLASS_TINTS: Record<GlassTint, string[]> = {
   clear: [],
@@ -131,7 +229,7 @@ export const GLASS_STYLES: Record<GlassStyleId, GlassStyle> = {
 export const GLASS_STYLE_ORDER: GlassStyleId[] = ["calibrated", "optical", "frost", "smoked", "lagoon", "blush"];
 
 /** The style whose four values the settings match exactly (null once the user fine-tunes). */
-export function activeGlassStyle(s: { theme: ThemeId; glassFrostLevel?: number; glassRefraction?: number; glassTint?: GlassTint }): GlassStyleId | null {
+export function activeGlassStyle(s: { theme: ThemeSelection; glassFrostLevel?: number; glassRefraction?: number; glassTint?: GlassTint }): GlassStyleId | null {
   const near = (a: number | undefined, b: number) => Math.abs((a ?? NaN) - b) < 0.005;
   return (
     GLASS_STYLE_ORDER.find((id) => {
@@ -142,6 +240,7 @@ export function activeGlassStyle(s: { theme: ThemeId; glassFrostLevel?: number; 
 }
 
 export const THEME_ORDER: ThemeId[] = ["liquid-glass", "matte-glass", "midnight", "white", "black"];
+export const THEME_SELECTION_ORDER: ThemeSelection[] = ["system", ...THEME_ORDER];
 
 /** Concentric with the capsule: inner = outer − padding − the pill's 1px border, never under 8px. */
 export const concentric = (radius: number, padding: number): number => Math.max(8, radius - padding - 1);
@@ -160,10 +259,13 @@ export function spanWidth(span: "1x1" | "2x1" | "3x1", size: SizeTokens): number
   return units * size.unit + (units - 1) * size.gap;
 }
 
-export function applyTheme(themeId: ThemeId, sizeId: SizePreset, accent: string): void {
-  const theme = THEMES[themeId] ?? THEMES["liquid-glass"];
+export function applyTheme(themeId: ThemeSelection, sizeId: SizePreset, accent: string, appearance: TaskbarAppearance | null = null): void {
+  appearance = taskbarAppearanceForTheme(themeId, appearance);
+  const theme = resolveTheme(themeId, appearance);
   const size = SIZES[sizeId] ?? SIZES.medium;
   const root = document.documentElement;
+  const manualRgb = /^#[\da-f]{6}$/i.test(accent) ? [1, 3, 5].map((i) => Number.parseInt(accent.slice(i, i + 2), 16)) as RGB : null;
+  const transparency = appearance ? appearance.transparency && !appearance.highContrast : true;
   const vars: Record<string, string> = {
     "--lb-surface": theme.surface,
     "--lb-border": theme.border,
@@ -177,7 +279,9 @@ export function applyTheme(themeId: ThemeId, sizeId: SizePreset, accent: string)
     "--lb-backdrop": theme.backdrop,
     "--lb-menu": theme.menu,
     "--lb-shadow": theme.shadow,
-    "--lb-accent": accent,
+    "--lb-accent": theme.accent ?? accent,
+    "--lb-accent-text": theme.accentText ?? (manualRgb ? rgbHex(readableText(manualRgb)) : "#ffffff"),
+    "--lb-transparency": transparency ? "1" : "0",
     "--lb-height": `${size.height}px`,
     "--lb-padding": `${size.padding}px`,
     "--lb-padding-x": `${size.padX}px`,
@@ -193,6 +297,9 @@ export function applyTheme(themeId: ThemeId, sizeId: SizePreset, accent: string)
   for (const [k, v] of Object.entries(vars)) root.style.setProperty(k, v);
   root.dataset.theme = theme.id;
   root.dataset.scheme = theme.scheme;
+  root.dataset.systemAppearance = String(appearance !== null);
+  root.dataset.highContrast = String(Boolean(appearance?.highContrast));
+  root.dataset.transparency = String(transparency);
   root.style.colorScheme = theme.scheme;
 }
 
@@ -218,6 +325,8 @@ export interface FrostPreset {
   rim: number;
   /** Luminance-preserving saturation boost of the backdrop. */
   vibrancy: number;
+  /** Windows surface tint is authoritative; skip the manual shader's adaptive white lift. */
+  system?: boolean;
   /** 1 = paint the whole capsule pure #000 (Pure OLED Black): the bulge keeps its shape, no rim or haze. */
   pure?: number;
 }
@@ -265,6 +374,25 @@ export function frostPreset(themeId: ThemeId | undefined, level: number | undefi
     clarity: 0.9 * (1 - t) ** 1.5,
     rim: (1.15 - 0.5 * t) * o.rim,
     vibrancy: o.vibrancy,
+  };
+}
+
+/** Preserve blur/refraction controls without letting the old theme tint recolour Windows. */
+export function taskbarFrost(preset: FrostPreset, appearance: TaskbarAppearance | null): FrostPreset {
+  if (!appearance) return preset;
+  const p = taskbarPalette(appearance);
+  // At the black/white crossover, even a small desktop bleed can break text contrast.
+  // Only these marginal accents need an opaque veil; neutral taskbars retain transparency.
+  let tint = p.transparency ? Math.max(0.94, preset.tint) : 1;
+  const worstBackdrop = p.text[0] === 255 ? WHITE : BLACK;
+  while (tint < 1 && contrast(p.text, mixRgb(worstBackdrop, p.surface, tint)) < 4.5) tint = Math.min(1, tint + 0.01);
+  return {
+    ...preset,
+    system: true,
+    tintRgb: p.surface.map((v) => v / 255) as RGB,
+    tint,
+    pure: 0,
+    ...(p.highContrast ? { rim: 0, refraction: 0, clarity: 0, vibrancy: 1 } : {}),
   };
 }
 

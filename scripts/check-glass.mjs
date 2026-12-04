@@ -51,7 +51,7 @@ const mid = frostPreset("liquid-glass", 0.5);
 assert.ok(mid.tint >= 0.1 && mid.tint <= 0.14 && radius(mid) < 31.7 * 0.6, JSON.stringify(mid));
 
 // Concentric cards: outer radius - padding - the 1px border.
-assert.deepEqual(Object.values(SIZES).map((s) => s.cardRadius), [16, 15, 14]);
+assert.deepEqual(Object.values(SIZES).map((s) => s.cardRadius), [13, 15, 16, 15]);
 
 // Adaptive diffusion over bright backdrops: untouched over dark ones, blur grows with brightness,
 // stays in the Kawase band, and only blur changes (tint, rim and refraction are the preset's).

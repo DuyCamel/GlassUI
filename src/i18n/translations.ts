@@ -1,5 +1,5 @@
 // Every user-facing string. English is the source of truth for the key set; French lives here, the
-// other eleven languages in ./locales/<lang>.ts. Every dictionary is typed against `en`, so a missing or
+// other languages in ./locales/<lang>.ts. Every dictionary is typed against `en`, so a missing or
 // misspelled key is a compile error; `cargo test --lib i18n` also checks empty values and placeholders.
 import { es } from "./locales/es";
 import { de } from "./locales/de";
@@ -12,11 +12,12 @@ import { ru } from "./locales/ru";
 import { ko } from "./locales/ko";
 import { zh } from "./locales/zh";
 import { nl } from "./locales/nl";
+import { vi } from "./locales/vi";
 
 // Placeholders use `{name}` and are filled by `translate()` in ./index.tsx.
 // Backend-side strings (tray menu, native toasts) live in src-tauri/src/i18n.rs.
 
-export type Lang = "fr" | "en" | "es" | "ar" | "de" | "tr" | "ja" | "pt" | "it" | "ru" | "ko" | "zh" | "nl";
+export type Lang = "fr" | "en" | "es" | "ar" | "de" | "tr" | "ja" | "pt" | "it" | "ru" | "ko" | "zh" | "nl" | "vi";
 
 export const LANGUAGES: Array<{ id: Lang; label: string; locale: string }> = [
   { id: "fr", label: "Français", locale: "fr-FR" },
@@ -32,11 +33,56 @@ export const LANGUAGES: Array<{ id: Lang; label: string; locale: string }> = [
   { id: "ko", label: "한국어", locale: "ko-KR" },
   { id: "zh", label: "简体中文", locale: "zh-CN" },
   { id: "nl", label: "Nederlands", locale: "nl-NL" },
+  { id: "vi", label: "Tiếng Việt", locale: "vi-VN" },
 ];
 
 export const DEFAULT_LANG: Lang = "fr";
 
 const en = {
+  "settings.tab.wallpaper": "Live wallpaper",
+  "wallpaper.title": "ASCII Lakeside",
+  "wallpaper.subtitle": "A quiet lake, a swaying swing, and a little light between the leaves.",
+  "wallpaper.library": "Wallpaper library",
+  "wallpaper.customize": "Make it yours",
+  "wallpaper.season.spring": "Cherry blossom",
+  "wallpaper.season.summer": "Emerald summer",
+  "wallpaper.season.autumn": "Golden autumn",
+  "wallpaper.season.winter": "Silent snow",
+  "wallpaper.season.night": "Firefly night",
+  "wallpaper.preview": "Preview",
+  "wallpaper.apply": "Set as wallpaper",
+  "wallpaper.disable": "Restore Windows wallpaper",
+  "wallpaper.enabled": "Live on your desktop",
+  "wallpaper.disabled": "Preview only",
+  "wallpaper.save": "Save to library",
+  "wallpaper.name": "Preset name",
+  "wallpaper.saved": "Your collection",
+  "wallpaper.empty": "Save your own variations here.",
+  "wallpaper.remove": "Remove preset",
+  "wallpaper.import": "Import preset",
+  "wallpaper.export": "Export preset",
+  "wallpaper.speed": "Motion speed",
+  "wallpaper.density": "ASCII detail",
+  "wallpaper.glow": "Shimmer",
+  "wallpaper.fps": "Frame rate",
+  "wallpaper.fpsHint": "Lower frame rates use less GPU power.",
+  "wallpaper.battery": "Pause on battery",
+  "wallpaper.batteryHint": "Keep a still frame while unplugged.",
+  "wallpaper.efficiency": "Designed to stay light",
+  "wallpaper.efficiencyHint": "GPU-rendered ASCII, capped resolution, no video or downloads. Animation pauses when the desktop is covered, the screen is off, or the session is locked.",
+  "wallpaper.savedMessage": "Preset saved.",
+  "wallpaper.appliedMessage": "Wallpaper applied.",
+  "wallpaper.disabledMessage": "Windows wallpaper restored.",
+  "wallpaper.invalidFile": "Choose a valid WinGlass wallpaper preset.",
+  "wallpaper.tooLarge": "Preset files must be smaller than 32 KB.",
+  "wallpaper.limit": "Your library can hold up to 24 saved presets.",
+  "wallpaper.failed": "Could not apply wallpaper: {error}",
+  "wallpaper.unsupported": "This device cannot render the ASCII scene.",
+  "wallpaper.saving": "Saving…",
+  "wallpaper.nameRequired": "Enter a name for your preset.",
+  "wallpaper.importHint": "WinGlass preset files (.winglass-wallpaper.json), not videos or executable scripts.",
+  "wallpaper.play": "Play preview",
+  "wallpaper.pause": "Pause preview",
   "widget.day-timeline.name": "Day Timeline",
   "widget.day-timeline.desc": "Today's events on a line, with a marker for now",
   "widget.mic.name": "Microphone",
@@ -239,6 +285,8 @@ const en = {
   "dock.releaseBottom": "Release to dock at the bottom",
 
   // ------------------------------------------------------------ themes, sizes, frost
+  "theme.system.name": "Windows",
+  "theme.system.desc": "Automatically follow the Windows taskbar appearance",
   "theme.liquid-glass.name": "iOS Liquid Glass",
   "theme.liquid-glass.desc": "Clear curved lens, live refraction",
   "theme.matte-glass.name": "Matte Liquid Glass",
@@ -735,6 +783,10 @@ const en = {
   "winx.power": "Shut down or sign out",
   "winx.signout": "Sign out",
   "sysmenu.connectivity": "Connectivity",
+  "sysmenu.quickSettings": "Quick settings",
+  "sysmenu.airplane": "Airplane mode",
+  "sysmenu.energySaver": "Energy saver",
+  "sysmenu.studioEffects": "Studio effects",
   "sysmenu.wifi": "Wi-Fi",
   "sysmenu.ethernet": "Ethernet",
   "sysmenu.bluetooth": "Bluetooth",
@@ -983,6 +1035,50 @@ export type TranslationKey = keyof typeof en;
 export type Dictionary = Record<TranslationKey, string>;
 
 const fr: Dictionary = {
+  "settings.tab.wallpaper": "Fond d’écran animé",
+  "wallpaper.title": "Lac en ASCII",
+  "wallpaper.subtitle": "Un lac paisible, une balançoire qui se balance et un peu de lumière entre les feuilles.",
+  "wallpaper.library": "Bibliothèque de fonds d’écran",
+  "wallpaper.customize": "À votre image",
+  "wallpaper.season.spring": "Cerisiers en fleurs",
+  "wallpaper.season.summer": "Été émeraude",
+  "wallpaper.season.autumn": "Automne doré",
+  "wallpaper.season.winter": "Neige silencieuse",
+  "wallpaper.season.night": "Nuit de lucioles",
+  "wallpaper.preview": "Aperçu",
+  "wallpaper.apply": "Définir comme fond d’écran",
+  "wallpaper.disable": "Rétablir le fond d’écran Windows",
+  "wallpaper.enabled": "Animé sur votre bureau",
+  "wallpaper.disabled": "Aperçu uniquement",
+  "wallpaper.save": "Enregistrer dans la bibliothèque",
+  "wallpaper.name": "Nom du préréglage",
+  "wallpaper.saved": "Votre collection",
+  "wallpaper.empty": "Enregistrez vos propres variations ici.",
+  "wallpaper.remove": "Supprimer le préréglage",
+  "wallpaper.import": "Importer un préréglage",
+  "wallpaper.export": "Exporter le préréglage",
+  "wallpaper.speed": "Vitesse des mouvements",
+  "wallpaper.density": "Détail ASCII",
+  "wallpaper.glow": "Scintillement",
+  "wallpaper.fps": "Fréquence d’images",
+  "wallpaper.fpsHint": "Une fréquence d’images plus basse sollicite moins le GPU.",
+  "wallpaper.battery": "Mettre en pause sur batterie",
+  "wallpaper.batteryHint": "Conserve une image fixe lorsque l’ordinateur est débranché.",
+  "wallpaper.efficiency": "Conçu pour rester léger",
+  "wallpaper.efficiencyHint": "ASCII rendu par le GPU, résolution limitée, sans vidéo ni téléchargement. L’animation se met en pause lorsque le bureau est masqué, l’écran éteint ou la session verrouillée.",
+  "wallpaper.savedMessage": "Préréglage enregistré.",
+  "wallpaper.appliedMessage": "Fond d’écran appliqué.",
+  "wallpaper.disabledMessage": "Fond d’écran Windows rétabli.",
+  "wallpaper.invalidFile": "Choisissez un préréglage de fond d’écran WinGlass valide.",
+  "wallpaper.tooLarge": "Les fichiers de préréglage doivent faire moins de 32 Ko.",
+  "wallpaper.limit": "Votre bibliothèque peut contenir jusqu’à 24 préréglages enregistrés.",
+  "wallpaper.failed": "Impossible d’appliquer le fond d’écran : {error}",
+  "wallpaper.unsupported": "Cet appareil ne peut pas afficher la scène ASCII.",
+  "wallpaper.saving": "Enregistrement…",
+  "wallpaper.nameRequired": "Donnez un nom à votre préréglage.",
+  "wallpaper.importHint": "Fichiers de préréglage WinGlass (.winglass-wallpaper.json), pas de vidéos ni de scripts exécutables.",
+  "wallpaper.play": "Lire l’aperçu",
+  "wallpaper.pause": "Mettre l’aperçu en pause",
   "widget.day-timeline.name": "Fil de la journée",
   "widget.day-timeline.desc": "Les événements du jour sur une ligne, avec l'heure actuelle",
   "widget.mic.name": "Micro",
@@ -1185,6 +1281,8 @@ const fr: Dictionary = {
   "dock.releaseBottom": "Relâchez pour ancrer en bas",
 
   // ------------------------------------------------------------ themes, sizes, frost
+  "theme.system.name": "Windows",
+  "theme.system.desc": "Suivre automatiquement l’apparence de la barre des tâches Windows",
   "theme.liquid-glass.name": "Verre liquide iOS",
   "theme.liquid-glass.desc": "Lentille claire, réfraction en direct",
   "theme.matte-glass.name": "Verre liquide mat",
@@ -1681,6 +1779,10 @@ const fr: Dictionary = {
   "winx.power": "Arrêter ou se déconnecter",
   "winx.signout": "Se déconnecter",
   "sysmenu.connectivity": "Connectivité",
+  "sysmenu.quickSettings": "Paramètres rapides",
+  "sysmenu.airplane": "Mode avion",
+  "sysmenu.energySaver": "Économiseur d'énergie",
+  "sysmenu.studioEffects": "Effets Studio",
   "sysmenu.wifi": "Wi-Fi",
   "sysmenu.ethernet": "Ethernet",
   "sysmenu.bluetooth": "Bluetooth",
@@ -1925,4 +2027,4 @@ const fr: Dictionary = {
   "island.usbRemoved": "Clé USB retirée",
 };
 
-export const TRANSLATIONS: Record<Lang, Dictionary> = { en, fr, es, de, tr, ar, ja, pt, it, ru, ko, zh, nl };
+export const TRANSLATIONS: Record<Lang, Dictionary> = { en, fr, es, de, tr, ar, ja, pt, it, ru, ko, zh, nl, vi };

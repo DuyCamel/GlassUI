@@ -6,16 +6,36 @@ import type { LucideIcon } from "lucide-react";
 // ---------------------------------------------------------------- themes & sizes
 
 export type ThemeId = "liquid-glass" | "matte-glass" | "midnight" | "white" | "black";
+export type ThemeSelection = ThemeId | "system";
 /** Extra small · Small (`compact`, its historic id) · Medium · Large. */
 export type SizePreset = "xs" | "compact" | "medium" | "large";
 export type DockPosition = "bottom" | "top" | "left" | "right";
 export type TaskbarMode = "native" | "auto_hide" | "completely_hidden";
-export type Language = "fr" | "en" | "es" | "ar" | "de" | "tr" | "ja" | "pt" | "it" | "ru" | "ko" | "zh" | "nl";
+export type Language = "fr" | "en" | "es" | "ar" | "de" | "tr" | "ja" | "pt" | "it" | "ru" | "ko" | "zh" | "nl" | "vi";
 /** « Window Animation Style » (genie.rs `Style`): "none" = instant, no transition at all. */
 export type WindowAnimationStyle = "genie" | "pop" | "glide" | "none";
 /** Genie length preset: fast 190 ms, normal 260 ms, smooth 340 ms (other styles scale with it). */
 export type WindowAnimationSpeed = "fast" | "normal" | "smooth";
 export type GlassTint = "clear" | "azure" | "violet" | "mint" | "smoke" | "rose" | "amber" | "ocean";
+
+/** Native sRGB channels, 0–255 (not normalized shader values). */
+export type RGB = [number, number, number];
+
+/** Cached Windows taskbar appearance, pushed only when it changes; never persisted in Settings. */
+export interface TaskbarAppearance {
+  revision: number;
+  /** Windows SYSTEM light mode, independently of the apps' light/dark preference. */
+  light: boolean;
+  accent: RGB;
+  colorPrevalence: boolean;
+  transparency: boolean;
+  highContrast: null | {
+    background: RGB;
+    foreground: RGB;
+    highlight: RGB;
+    highlightText: RGB;
+  };
+}
 
 export interface ThemeTokens {
   id: ThemeId;
@@ -34,6 +54,10 @@ export interface ThemeTokens {
   menu: string;
   shadow: string;
   usesGlassShader: boolean;
+  /** Present for native appearance; the manual fallback still uses Settings.accent. */
+  accent?: string;
+  /** Accessible label colour on a filled accent control. */
+  accentText?: string;
 }
 
 export interface SizeTokens {
@@ -89,8 +113,46 @@ export interface ProviderSettings {
   pollMinutes: number;
 }
 
+export type WallpaperSeason = "spring" | "summer" | "autumn" | "winter" | "night";
+
+export interface WallpaperPreset {
+  id: string;
+  name: string;
+  season: WallpaperSeason;
+  speed: number;
+  density: number;
+  glow: number;
+}
+
+export interface WallpaperSettings {
+  enabled: boolean;
+  active: WallpaperPreset;
+  saved: WallpaperPreset[];
+  fps: 15 | 24 | 30;
+  pauseOnBattery: boolean;
+}
+
+export interface WallpaperDisplay {
+  id: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  paused: boolean;
+}
+
+export interface WallpaperSnapshot {
+  revision: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  displays: WallpaperDisplay[];
+}
+
 export interface Settings {
-  theme: ThemeId;
+  wallpaper: WallpaperSettings;
+  theme: ThemeSelection;
   size: SizePreset;
   position: DockPosition;
   monitor: string | null;
@@ -417,12 +479,19 @@ export interface AppWindow {
   isActive: boolean;
 }
 
+export interface BrowserProfile {
+  directory: string;
+  userDataDir: string | null;
+  appId: string | null;
+}
+
 export interface AppEntry {
   id: string;
   name: string;
   exePath: string | null;
   iconKey: string;
   pinnedPath: string | null;
+  browserProfile: BrowserProfile | null;
   windows: AppWindow[];
   isActive: boolean;
 }

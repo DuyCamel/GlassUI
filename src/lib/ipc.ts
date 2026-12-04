@@ -9,6 +9,7 @@ import type {
   AppAudio,
   AppHit,
   BrightnessDisplay,
+  BrowserProfile,
   ClipItem,
   MicState,
   RecentItem,
@@ -26,15 +27,18 @@ import type {
   MediaState,
   ProviderId,
   ProviderResult,
+  RadioStatus,
   GeoPlace,
   Mosque,
   ScreenTimeDay,
   Settings,
+  TaskbarAppearance,
   TaskbarMode,
   TelemetrySample,
   Todo,
   ToastSpec,
   WindowPreview,
+  WallpaperSnapshot,
   WifiNetwork,
   BtDevice,
   Desktops,
@@ -49,7 +53,9 @@ export type HitRect = [number, number, number, number];
 
 export const ipc = {
   getSettings: () => invoke<Settings>("get_settings"),
-  updateSettings: (settings: Settings) => invoke<Settings>("update_settings", { settings }),
+  /** One cached native snapshot for newly-created windows; updates arrive as events. */
+  getTaskbarAppearance: () => invoke<TaskbarAppearance>("get_taskbar_appearance"),
+  updateSettings: (settings: Settings, applyWallpaper = false) => invoke<Settings>("update_settings", { settings, applyWallpaper }),
   getDockLayout: () => invoke<DockLayout>("get_dock_layout"),
   geocodeCity: (query: string, language: string) => invoke<GeoPlace[]>("geocode_city", { query, language }),
   searchMawaqitMosques: (query: string) => invoke<Mosque[]>("search_mawaqit_mosques", { query }),
@@ -75,8 +81,11 @@ export const ipc = {
     return invoke<void>("close_window", { label });
   },
 
-  setGlassRect: (rect: HitRect) => invoke<void>("set_glass_rect", { rect }),
+  setGlassRect: (rect: HitRect) => invoke<void>("set_glass_rect", { rect, cssWidth: window.innerWidth }),
   overlayReady: () => invoke<void>("overlay_ready"),
+  wallpaperSnapshot: () => invoke<WallpaperSnapshot>("wallpaper_snapshot"),
+  wallpaperReady: (revision: number) => invoke<WallpaperSnapshot>("wallpaper_ready", { revision }),
+  wallpaperFailed: () => invoke<void>("wallpaper_failed"),
   /** Show a WinGlass toast; the backend creates the toast window on demand. */
   pushToast: (spec: ToastSpec) => invoke<void>("push_toast", { spec }),
   toastTakePending: () => invoke<ToastSpec[]>("toast_take_pending"),
@@ -104,9 +113,9 @@ export const ipc = {
   closeAppWindow: (hwnd: number) => invoke<void>("close_app_window", { hwnd }),
   /** Main dock only: lone Windows key -> `search:open` (hook installed) or Start (removed). */
   setWinKeySearch: (enabled: boolean) => invoke<void>("set_win_key_search", { enabled }),
-  launchApp: (path: string) => invoke<void>("launch_app", { path }),
-  openFilesWith: (path: string, files: string[]) => invoke<void>("open_files_with", { path, files }),
-  pinApp: (target: string, name: string, iconKey: string) => invoke<void>("pin_app", { target, name, iconKey }),
+  launchApp: (path: string, browserProfile?: BrowserProfile | null) => invoke<void>("launch_app", { path, browserProfile }),
+  openFilesWith: (path: string, files: string[], browserProfile?: BrowserProfile | null) => invoke<void>("open_files_with", { path, files, browserProfile }),
+  pinApp: (target: string, name: string, iconKey: string, browserProfile?: BrowserProfile | null) => invoke<void>("pin_app", { target, name, iconKey, browserProfile }),
   unpinApp: (target: string) => invoke<void>("unpin_app", { target }),
   openTarget: (target: string) => invoke<void>("open_target", { target }),
   searchInstalledApps: (query: string) => invoke<AppHit[]>("search_installed_apps", { query }),
@@ -153,6 +162,8 @@ export const ipc = {
   sunTimes: () => invoke<SunTimes>("sun_times"),
 
   getScreenTime: (day?: string) => invoke<ScreenTimeDay>("get_screen_time", { day: day ?? null }),
+  /** Fresh native state; null means absent, unavailable, or still transitioning. */
+  getRadioStates: () => invoke<RadioStatus>("get_radio_states"),
   setRadio: (kind: "wifi" | "bluetooth", on: boolean) => invoke<void>("set_radio", { kind, on }),
   setHotspot: (on: boolean) => invoke<void>("set_hotspot", { on }),
   cycleKeyboardLayout: () => invoke<void>("cycle_keyboard_layout"),
@@ -198,7 +209,7 @@ export const ipc = {
   hungApps: () => invoke<HungApp[]>("hung_apps"),
   /** Confirmed in the UI first. */
   endHungApp: (pid: number) => invoke<void>("end_hung_app", { pid }),
-  launchAppAdmin: (path: string) => invoke<void>("launch_app_admin", { path }),
+  launchAppAdmin: (path: string, browserProfile?: BrowserProfile | null) => invoke<void>("launch_app_admin", { path, browserProfile }),
   appRecentFiles: (exe: string) => invoke<RecentItem[]>("app_recent_files", { exe }),
   shelfList: () => invoke<ShelfItem[]>("shelf_list"),
   shelfAdd: (paths: string[]) => invoke<ShelfItem[]>("shelf_add", { paths }),
@@ -212,7 +223,9 @@ export const ipc = {
 
 /** Events crossing window boundaries. */
 export interface AppEvents {
+  "wallpaper:state": WallpaperSnapshot;
   "settings:changed": Settings;
+  "taskbar:appearance-changed": TaskbarAppearance;
   "dock:position-changed": DockPosition;
   "dock:layout": DockLayout;
   "dock:fullscreen": boolean;

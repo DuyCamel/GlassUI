@@ -2,11 +2,11 @@
 //!
 //! * `dxgi_capture` — desktop duplication of whatever is behind the dock (and the Settings window).
 //!
-//! The dock source only runs while the theme is liquid glass; the Settings one while it is open.
+//! The dock source runs for glass themes (including System); the Settings one while it is open.
 
 pub mod dxgi_capture;
 
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tauri::http::{Response, StatusCode};
 use windows::Win32::Foundation::RECT;
 
@@ -35,10 +35,14 @@ pub fn start(app: AppHandle) {
     dxgi_capture::start(app);
 }
 
-/// Enable the capture for the current theme / settings.
-pub fn configure(app: &AppHandle, liquid_glass: bool, snapshot: bool) {
-    dxgi_capture::set_snapshot(snapshot);
-    dxgi_capture::set_enabled(app, liquid_glass);
+/// Keep the settings read guard through configuration so a stale refresh cannot override a newer mode.
+pub fn configure(app: &AppHandle) {
+    // HWND lookup can wait on the UI thread; never do it while holding settings.
+    let dock_hwnd = app.get_webview_window("dock").and_then(|dock| dock.hwnd().ok()).map(|raw| raw.0 as isize);
+    let state = app.state::<crate::AppState>();
+    let settings = state.settings.read();
+    dxgi_capture::set_snapshot(settings.capture_visible);
+    dxgi_capture::set_enabled(dock_hwnd, settings.uses_glass_capture(), settings.theme == "system");
 }
 
 /// Screen-space physical rect of the dock pill.

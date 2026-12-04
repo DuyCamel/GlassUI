@@ -44,12 +44,12 @@ use crate::lru::LruCache;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppEntry {
-    /// Stable id: pinned shortcut path, or lowercase exe path for unpinned running apps.
     pub id: String,
     pub name: String,
     pub exe_path: Option<String>,
     pub icon_key: String,
     pub pinned_path: Option<String>,
+    pub browser_profile: Option<BrowserProfile>,
     pub windows: Vec<AppWindow>,
     pub is_active: bool,
 }
@@ -69,6 +69,55 @@ pub(crate) struct RawWindow {
     pub exe: String,
     /// AUMID of a packaged (Store / MSIX) process: its exe carries no usable icon, the AppsFolder entry does.
     pub aumid: Option<String>,
+    browser: Option<BrowserWindow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserProfile {
+    pub directory: String,
+    pub user_data_dir: Option<String>,
+    pub app_id: Option<String>,
+}
+
+impl BrowserProfile {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.directory.is_empty() || matches!(self.directory.as_str(), "." | "..")
+            || self.directory.contains(['/', '\\', '"']) || self.directory.chars().any(char::is_control)
+        {
+            return Err("invalid Chrome profile directory".into());
+        }
+        if self.user_data_dir.as_ref().is_some_and(|dir| {
+            !super::app_search::is_local_path(dir) || dir.contains('"') || dir.chars().any(char::is_control)
+        }) {
+            return Err("invalid Chrome user data directory".into());
+        }
+        if self.app_id.as_ref().is_some_and(|id| id.len() != 32 || !id.bytes().all(|c| (b'a'..=b'p').contains(&c))) {
+            return Err("invalid Chrome app id".into());
+        }
+        Ok(())
+    }
+
+    fn args(&self) -> Vec<String> {
+        let mut args = vec![format!("--profile-directory={}", self.directory)];
+        if let Some(dir) = &self.user_data_dir {
+            args.push(format!("--user-data-dir={dir}"));
+        }
+        if let Some(id) = &self.app_id {
+            args.push(format!("--app-id={id}"));
+        }
+        args
+    }
+
+    fn key(&self) -> String {
+        serde_json::to_string(self).unwrap().to_lowercase()
+    }
+}
+
+struct BrowserWindow {
+    profile: BrowserProfile,
+    name: Option<String>,
+    icon: Option<String>,
 }
 
 /// One WinGlass pin, in dock order. Persisted as JSON in `kv.pinned_apps`.
@@ -81,6 +130,23 @@ pub struct Pin {
     pub icon_key: String,
     /// Executable matched against open windows. None for packaged AUMIDs: their windows stay unpinned entries.
     pub exe: Option<String>,
+    #[serde(default)]
+    pub browser_profile: Option<BrowserProfile>,
+}
+
+impl Pin {
+    pub fn id(&self) -> String {
+        match &self.browser_profile {
+            Some(profile) => format!("{}#chrome:{}", self.target, profile.key()),
+            None => self.target.clone(),
+        }
+    }
+
+    pub fn same_app(&self, other: &Self) -> bool {
+        self.browser_profile.as_ref().map(BrowserProfile::key) == other.browser_profile.as_ref().map(BrowserProfile::key)
+            && (self.target.eq_ignore_ascii_case(&other.target)
+                || matches!((&self.exe, &other.exe), (Some(a), Some(b)) if exe_identity(a) == exe_identity(b)))
+    }
 }
 
 /// None until loaded from SQLite or seeded once from the Windows taskbar pins.
@@ -88,8 +154,19 @@ static PINS: Lazy<Mutex<Option<Vec<Pin>>>> = Lazy::new(|| Mutex::new(None));
 /// Unpinned app keys in the order they first appeared, so focus (EnumWindows z-order) never reorders the dock.
 static LAUNCH_ORDER: Lazy<Mutex<Vec<String>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
-pub fn set_pins(pins: Vec<Pin>) {
-    *PINS.lock() = Some(pins);
+pub fn set_pins(mut pins: Vec<Pin>) {
+    for pin in &mut pins {
+        if pin.browser_profile.is_none() {
+            pin.browser_profile = target_browser_profile(&pin.target);
+        }
+    }
+    let mut unique: Vec<Pin> = Vec::new();
+    for pin in pins {
+        if !unique.iter().any(|p| p.same_app(&pin)) {
+            unique.push(pin);
+        }
+    }
+    *PINS.lock() = Some(unique);
 }
 
 pub fn pins() -> Vec<Pin> {
@@ -98,7 +175,10 @@ pub fn pins() -> Vec<Pin> {
     }
     let seed: Vec<Pin> = pinned_shortcuts()
         .into_iter()
-        .map(|s| Pin { target: s.path.clone(), name: s.name, icon_key: s.path, exe: s.target })
+        .map(|s| Pin {
+            browser_profile: target_browser_profile(&s.path),
+            target: s.path.clone(), name: s.name, icon_key: s.path, exe: s.target,
+        })
         .collect();
     PINS.lock().get_or_insert(seed).clone()
 }
@@ -286,7 +366,7 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
             }
         }
     }
-    out.push(RawWindow { hwnd, title: window_title(hwnd), exe, aumid: process_aumid(pid) });
+    out.push(RawWindow { hwnd, title: window_title(hwnd), exe, aumid: process_aumid(pid), browser: None });
     BOOL(1)
 }
 
@@ -295,13 +375,124 @@ pub(crate) fn enumerate_windows() -> Vec<RawWindow> {
     unsafe {
         let _ = EnumWindows(Some(enum_windows_proc), LPARAM(&mut out as *mut _ as isize));
     }
+    for window in &mut out {
+        if is_chrome(&window.exe) {
+            let hwnd = window.hwnd.0 as isize;
+            let exe = window.exe.clone();
+            window.browser = with_com(move || browser_window(HWND(hwnd as *mut _), &exe)).flatten();
+        }
+    }
     out
 }
 
+fn is_chrome(exe: &str) -> bool {
+    Path::new(exe).file_name().is_some_and(|name| name.eq_ignore_ascii_case("chrome.exe") || name.eq_ignore_ascii_case("chrome_proxy.exe"))
+}
+
+fn exe_identity(exe: &str) -> String {
+    let path = Path::new(exe);
+    if is_chrome(exe) {
+        return path.with_file_name("chrome.exe").to_string_lossy().to_lowercase();
+    }
+    if path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("Zalo.exe")) {
+        if let Some(parent) = path.parent() {
+            let version = parent.file_name().map(|name| name.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            if version.strip_prefix("zalo-").is_some_and(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit() || c == b'.')) {
+                if let Some(root) = parent.parent() {
+                    return root.join("Zalo.exe").to_string_lossy().to_lowercase();
+                }
+            }
+        }
+    }
+    exe.to_lowercase()
+}
+
+fn command_args(command: &str) -> Vec<String> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::UI::Shell::CommandLineToArgvW;
+    let command = wide(command);
+    let mut count = 0;
+    unsafe {
+        let args = CommandLineToArgvW(PCWSTR(command.as_ptr()), &mut count);
+        if args.is_null() {
+            return Vec::new();
+        }
+        let out = std::slice::from_raw_parts(args, count as usize).iter().filter_map(|arg| arg.to_string().ok()).collect();
+        let _ = LocalFree(Some(HLOCAL(args as *mut _)));
+        out
+    }
+}
+
+fn profile_from_args(args: &[String]) -> Option<BrowserProfile> {
+    let flag = |name: &str| {
+        args.iter().enumerate().find_map(|(i, arg)| {
+            arg.strip_prefix(&format!("{name}=")).map(str::to_string)
+                .or_else(|| (arg == name).then(|| args.get(i + 1).cloned()).flatten())
+        })
+    };
+    let profile = BrowserProfile {
+        directory: flag("--profile-directory")?,
+        user_data_dir: flag("--user-data-dir"),
+        app_id: flag("--app-id"),
+    };
+    profile.validate().ok()?;
+    Some(profile)
+}
+
+pub fn target_browser_profile(target: &str) -> Option<BrowserProfile> {
+    if !is_shortcut(target) {
+        return None;
+    }
+    let target = target.to_string();
+    with_com(move || unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = windows::core::Interface::cast(&link).ok()?;
+        let path = wide(&target);
+        persist.Load(PCWSTR(path.as_ptr()), STGM_READ).ok()?;
+        let mut exe = vec![0u16; 1024];
+        link.GetPath(&mut exe, std::ptr::null_mut(), 0).ok()?;
+        if !is_chrome(&from_wide(&exe)) {
+            return None;
+        }
+        let mut args = vec![0u16; 32768];
+        link.GetArguments(&mut args).ok()?;
+        profile_from_args(&command_args(&format!("chrome.exe {}", from_wide(&args))))
+    }).flatten()
+}
+
+fn shell_property(store: &windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore, pid: u32) -> Option<String> {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::System::Com::{CoTaskMemFree, StructuredStorage::{PropVariantClear, PropVariantToStringAlloc}};
+    let key = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3), pid };
+    unsafe {
+        let mut value = store.GetValue(&key).ok()?;
+        let text = PropVariantToStringAlloc(&value).ok().and_then(|ptr| {
+            let text = ptr.to_string().ok();
+            CoTaskMemFree(Some(ptr.0 as *const _));
+            text
+        });
+        let _ = PropVariantClear(&mut value);
+        text.filter(|text| !text.is_empty())
+    }
+}
+
+fn browser_window(hwnd: HWND, exe: &str) -> Option<BrowserWindow> {
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+    let store: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(hwnd) }.ok()?;
+    let args = command_args(&shell_property(&store, 2)?);
+    if !args.first().is_some_and(|target| exe_identity(target) == exe_identity(exe)) {
+        return None;
+    }
+    let icon = shell_property(&store, 3).and_then(|resource| {
+        let path = resource.rsplit_once(',').map(|(path, _)| path).unwrap_or(&resource).trim_matches('"');
+        Path::new(path).is_file().then(|| path.to_string())
+    });
+    Some(BrowserWindow { profile: profile_from_args(&args)?, name: shell_property(&store, 4), icon })
+}
+
 fn pinned_dir() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| {
-        PathBuf::from(a).join("Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar")
-    })
+    // APPDATA may point at an isolated WinGlass profile, not the Windows taskbar's shortcuts.
+    super::app_search::known_folder(&windows::Win32::UI::Shell::FOLDERID_UserPinned).map(|dir| dir.join("TaskBar"))
 }
 
 pub(crate) fn resolve_shortcut(path: &Path) -> Option<String> {
@@ -456,12 +647,33 @@ mod order_tests {
     }
 }
 
+fn pin_matches(pin: &Pin, window: &RawWindow) -> bool {
+    if !pin.exe.as_ref().is_some_and(|exe| exe_identity(exe) == exe_identity(&window.exe)) {
+        return false;
+    }
+    if is_chrome(&window.exe) {
+        return matches!((&pin.browser_profile, &window.browser), (Some(pin), Some(window)) if pin.key() == window.profile.key());
+    }
+    true
+}
+
+fn window_key(window: &RawWindow) -> String {
+    let exe = exe_identity(&window.exe);
+    if is_chrome(&window.exe) {
+        return format!("{exe}#chrome:{}", window.browser.as_ref().map(|b| b.profile.key()).unwrap_or_default());
+    }
+    if exe.is_empty() { format!("hwnd:{}", window.hwnd.0 as i64) } else { exe }
+}
+
 pub fn list_apps() -> Vec<AppEntry> {
     let raw = enumerate_windows();
     let tracked = sentinel::last_external_foreground();
     let foreground = unsafe { GetForegroundWindow() };
     let fg_raw = if window_pid(foreground) == unsafe { GetCurrentProcessId() } { tracked } else { foreground.0 as isize };
+    group_apps(&raw, pins(), fg_raw, &mut LAUNCH_ORDER.lock())
+}
 
+fn group_apps(raw: &[RawWindow], pins: Vec<Pin>, fg_raw: isize, order: &mut Vec<String>) -> Vec<AppEntry> {
     let to_window = |w: &RawWindow| AppWindow {
         hwnd: w.hwnd.0 as i64,
         title: w.title.clone(),
@@ -472,24 +684,22 @@ pub fn list_apps() -> Vec<AppEntry> {
     let mut used = vec![false; raw.len()];
     let mut out = Vec::new();
 
-    for pin in pins() {
-        let target_lower = pin.exe.as_ref().map(|t| t.to_ascii_lowercase());
+    for pin in pins {
         let mut windows = Vec::new();
-        if let Some(target) = &target_lower {
-            for (i, w) in raw.iter().enumerate() {
-                if !used[i] && w.exe.to_ascii_lowercase() == *target {
-                    used[i] = true;
-                    windows.push(to_window(w));
-                }
+        for (i, w) in raw.iter().enumerate() {
+            if !used[i] && pin_matches(&pin, w) {
+                used[i] = true;
+                windows.push(to_window(w));
             }
         }
         let is_active = windows.iter().any(|w| w.is_active);
         out.push(AppEntry {
-            id: pin.target.clone(),
+            id: pin.id(),
             name: pin.name,
             exe_path: pin.exe,
             icon_key: pin.icon_key,
             pinned_path: Some(pin.target),
+            browser_profile: pin.browser_profile,
             windows,
             is_active,
         });
@@ -500,26 +710,31 @@ pub fn list_apps() -> Vec<AppEntry> {
         if used[i] {
             continue;
         }
-        let key = if w.exe.is_empty() { format!("hwnd:{}", w.hwnd.0 as i64) } else { w.exe.to_ascii_lowercase() };
+        let key = window_key(w);
         match groups.iter_mut().find(|(k, _)| *k == key) {
             Some((_, idx)) => idx.push(i),
             None => groups.push((key, vec![i])),
         }
     }
-    stable_order(&mut LAUNCH_ORDER.lock(), &mut groups);
+    stable_order(order, &mut groups);
     for (key, indices) in groups {
         let first = &raw[indices[0]];
         let windows: Vec<AppWindow> = indices.iter().map(|&i| to_window(&raw[i])).collect();
         let is_active = windows.iter().any(|w| w.is_active);
         out.push(AppEntry {
             id: key,
-            name: display_name(&first.exe, &first.title),
+            name: first.browser.as_ref().and_then(|b| b.name.clone()).unwrap_or_else(|| display_name(&first.exe, &first.title)),
             exe_path: if first.exe.is_empty() { None } else { Some(first.exe.clone()) },
-            icon_key: match (&first.aumid, first.exe.is_empty()) {
-                (Some(aumid), _) => format!("{}{aumid}", super::app_search::APPS_FOLDER_PREFIX),
-                (None, true) => format!("hwnd:{}", first.hwnd.0 as i64),
-                (None, false) => first.exe.clone(),
+            icon_key: if let Some(browser) = &first.browser {
+                browser.icon.clone().unwrap_or_else(|| format!("hwnd:{}", first.hwnd.0 as i64))
+            } else {
+                match (&first.aumid, first.exe.is_empty()) {
+                    (Some(aumid), _) => format!("{}{aumid}", super::app_search::APPS_FOLDER_PREFIX),
+                    (None, true) => format!("hwnd:{}", first.hwnd.0 as i64),
+                    (None, false) => first.exe.clone(),
+                }
             },
+            browser_profile: first.browser.as_ref().map(|b| b.profile.clone()),
             pinned_path: None,
             windows,
             is_active,
@@ -925,14 +1140,37 @@ pub fn focus(hwnd: HWND) {
 /// AUMID; anything else goes through `ShellExecuteExW`, which runs `.lnk` targets and shows the UAC
 /// prompt for elevated binaries (`taskmgr.exe`) instead of failing with ERROR_ELEVATION_REQUIRED.
 /// `target` must already be validated by the caller (`commands::launch_app`).
-pub fn launch(target: &str) -> Result<(), String> {
+pub fn launch(target: &str, profile: Option<BrowserProfile>) -> Result<(), String> {
     let target = target.to_string();
-    on_launch_thread(move || launch_on_sta(&target))
+    on_launch_thread(move || launch_on_sta(&target, profile.as_ref()))
+}
+
+pub fn validate_browser_profile(target: &str, profile: Option<&BrowserProfile>) -> Result<(), String> {
+    if let Some(profile) = profile {
+        profile.validate()?;
+        if !target_exe(target).as_deref().is_some_and(is_chrome) {
+            return Err("profile target must be Chrome".into());
+        }
+    }
+    Ok(())
+}
+
+fn browser_command(target: &str, profile: Option<&BrowserProfile>) -> Option<(String, Vec<String>)> {
+    let exe = if is_shortcut(target) { resolve_shortcut(Path::new(target))? } else { target.to_string() };
+    if !is_chrome(&exe) {
+        return None;
+    }
+    let profile = profile.cloned().or_else(|| target_browser_profile(target));
+    let mut args = profile.as_ref().map(BrowserProfile::args).unwrap_or_else(|| vec!["--profile-picker".into()]);
+    if profile.as_ref().is_some_and(|p| p.app_id.is_none()) {
+        args.push("--new-window".into());
+    }
+    Some((exe, args))
 }
 
 /// « Exécuter en tant qu'administrateur »: the `runas` verb (Windows shows its UAC prompt). Desktop
 /// `.exe` / `.lnk` targets only, validated by the caller; packaged apps cannot be elevated this way.
-pub fn launch_elevated(target: &str) -> Result<(), String> {
+pub fn launch_elevated(target: &str, profile: Option<BrowserProfile>) -> Result<(), String> {
     if target.starts_with(super::app_search::APPS_FOLDER_PREFIX) {
         return Err("Store apps cannot run as administrator".into());
     }
@@ -941,6 +1179,9 @@ pub fn launch_elevated(target: &str) -> Result<(), String> {
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
+        if let Some((exe, args)) = browser_command(&target, profile.as_ref()) {
+            return shell_exec("runas", &exe, Some(&quote_args(&args)), SW_SHOWNORMAL);
+        }
         shell_exec("runas", &target, None, SW_SHOWNORMAL)
     })
 }
@@ -948,7 +1189,7 @@ pub fn launch_elevated(target: &str) -> Result<(), String> {
 /// Files dropped on a dock icon: open them with that app (macOS dock semantics). `target` and
 /// `files` must already be validated by the caller (`commands::open_files_with`). Never surfaces an
 /// existing window instead: single-instance apps get the paths through their own relaunch hand-off.
-pub fn open_files_with(target: &str, files: Vec<String>) -> Result<(), String> {
+pub fn open_files_with(target: &str, files: Vec<String>, profile: Option<BrowserProfile>) -> Result<(), String> {
     let target = target.to_string();
     on_launch_thread(move || {
         unsafe {
@@ -960,14 +1201,34 @@ pub fn open_files_with(target: &str, files: Vec<String>) -> Result<(), String> {
             }
             return files.iter().try_for_each(|f| activate_packaged_for_file(aumid, f).map(drop).map_err(|e| format!("ActivateForFile failed ({e})")));
         }
+        if let Some((exe, mut args)) = browser_command(&target, profile.as_ref()) {
+            args.retain(|arg| arg != "--profile-picker");
+            args.extend(files);
+            return shell_open(&exe, Some(&quote_args(&args)));
+        }
         let exe = if is_shortcut(&target) { resolve_shortcut(Path::new(&target)).ok_or("shortcut has no target")? } else { target.clone() };
         shell_open(&exe, Some(&quote_args(&files)))
     })
 }
 
-/// Paths are validated (existing, local) so they never contain `"`; quoting keeps spaces intact.
-fn quote_args(files: &[String]) -> String {
-    files.iter().map(|f| format!("\"{f}\"")).collect::<Vec<_>>().join(" ")
+fn quote_args(args: &[String]) -> String {
+    args.iter().map(|arg| {
+        let mut quoted = String::from("\"");
+        let mut slashes = 0;
+        for c in arg.chars() {
+            if c == '\\' {
+                slashes += 1;
+            } else {
+                quoted.extend(std::iter::repeat_n('\\', slashes * if c == '"' { 2 } else { 1 }));
+                slashes = 0;
+                if c == '"' { quoted.push('\\'); }
+                quoted.push(c);
+            }
+        }
+        quoted.extend(std::iter::repeat_n('\\', slashes * 2));
+        quoted.push('"');
+        quoted
+    }).collect::<Vec<_>>().join(" ")
 }
 
 fn activate_packaged_for_file(aumid: &str, file: &str) -> windows::core::Result<u32> {
@@ -1014,12 +1275,15 @@ fn on_launch_thread(job: impl FnOnce() -> Result<(), String> + Send + 'static) -
 
 const LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-fn launch_on_sta(target: &str) -> Result<(), String> {
+fn launch_on_sta(target: &str, profile: Option<&BrowserProfile>) -> Result<(), String> {
     // The click on the dock was the last input, so this process may set the foreground: pass that
     // right on. The dock is never activated, and a consent prompt or window requested from the
     // background only flashes a button on the (hidden) taskbar — the "nothing happens" launch bug.
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    if let Some((exe, args)) = browser_command(target, profile) {
+        return shell_open(&exe, Some(&quote_args(&args)));
     }
     if let Some(aumid) = target.strip_prefix(super::app_search::APPS_FOLDER_PREFIX) {
         // Desktop apps listed by path (`{FOLDERID}\Taskmgr.exe`) are plain executables.
@@ -1079,7 +1343,7 @@ fn surface_existing(exe: &str) -> bool {
     if Path::new(exe).file_name().is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe")) {
         return false;
     }
-    let Some(window) = enumerate_windows().into_iter().find(|w| w.exe.eq_ignore_ascii_case(exe)) else {
+    let Some(window) = enumerate_windows().into_iter().find(|w| exe_identity(&w.exe) == exe_identity(exe)) else {
         return false;
     };
     unsafe {
@@ -1140,6 +1404,145 @@ fn shell_exec(verb: &str, target: &str, args: Option<&str>, show: SHOW_WINDOW_CM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn profile(directory: &str) -> BrowserProfile {
+        BrowserProfile { directory: directory.into(), user_data_dir: None, app_id: None }
+    }
+
+    fn pin(exe: &str, profile: Option<BrowserProfile>) -> Pin {
+        Pin { target: exe.into(), exe: Some(exe.into()), name: "App".into(), icon_key: exe.into(), browser_profile: profile }
+    }
+
+    fn window(exe: &str, hwnd: isize, profile: Option<BrowserProfile>) -> RawWindow {
+        RawWindow {
+            hwnd: HWND(hwnd as *mut _), title: "Window".into(), exe: exe.into(), aumid: None,
+            browser: profile.map(|profile| BrowserWindow { profile, name: None, icon: None }),
+        }
+    }
+
+    #[test]
+    fn chrome_profiles_keep_main_launcher_and_group_only_their_own_windows() {
+        let exe = r"C:\Chrome\chrome.exe";
+        let raw = vec![window(exe, 1, Some(profile("Default"))), window(exe, 2, Some(profile("Profile 5"))), window(exe, 3, Some(profile("Default")))];
+        let apps = group_apps(&raw, vec![pin(exe, None)], 2, &mut Vec::new());
+        assert_eq!(apps.len(), 3);
+        assert!(apps[0].windows.is_empty());
+        assert_eq!(apps[1].windows.iter().map(|w| w.hwnd).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(apps[2].windows[0].hwnd, 2);
+        assert!(!apps[0].is_active && !apps[1].is_active && apps[2].is_active);
+        let ids: std::collections::HashSet<_> = apps.iter().map(|a| &a.id).collect();
+        assert_eq!(ids.len(), apps.len());
+    }
+
+    #[test]
+    fn chrome_profile_pins_have_distinct_ids_and_survive_without_windows() {
+        let exe = r"C:\Chrome\chrome.exe";
+        let main = pin(exe, None);
+        let first = pin(exe, Some(profile("Default")));
+        let second = pin(exe, Some(profile("Profile 5")));
+        assert!(!main.same_app(&first));
+        assert!(!first.same_app(&second));
+        assert_ne!(first.id(), second.id());
+        assert!(first.same_app(&pin(r"c:\chrome\CHROME.EXE", Some(profile("default")))));
+        let raw = vec![window(exe, 1, Some(profile("Profile 5")))];
+        let apps = group_apps(&raw, vec![main, first, second], 1, &mut Vec::new());
+        assert_eq!(apps.len(), 3);
+        assert!(apps[0].windows.is_empty() && apps[1].windows.is_empty());
+        assert_eq!(apps[2].windows.len(), 1);
+    }
+
+    #[test]
+    fn chrome_pwas_and_user_data_roots_stay_separate() {
+        let exe = r"C:\Chrome\chrome.exe";
+        let normal = profile("Default");
+        let mut pwa = normal.clone();
+        pwa.app_id = Some("abcdefghijklmnopabcdefghijklmnop".into());
+        let mut custom = normal.clone();
+        custom.user_data_dir = Some(r"C:\Other Data".into());
+        let raw = vec![window(exe, 1, Some(normal)), window(exe, 2, Some(pwa.clone())), window(exe, 3, Some(custom))];
+        let apps = group_apps(&raw, vec![pin(r"C:\Chrome\chrome_proxy.exe", Some(pwa))], 1, &mut Vec::new());
+        assert_eq!(apps.len(), 3);
+        assert_eq!(apps[0].windows[0].hwnd, 2);
+        assert!(apps.iter().all(|a| a.windows.len() == 1));
+    }
+
+    #[test]
+    fn zalo_launcher_and_versioned_process_share_a_single_entry() {
+        let launcher = r"C:\Apps\Zalo\Zalo.exe";
+        let current = r"C:\Apps\Zalo\Zalo-26.11.20\Zalo.exe";
+        let previous = r"C:\Apps\Zalo\Zalo-26.10.1\Zalo.exe";
+        assert!(pin(launcher, None).same_app(&pin(current, None)));
+        let raw = vec![window(current, 1, None), window(previous, 2, None)];
+        let apps = group_apps(&raw, vec![pin(launcher, None)], 1, &mut Vec::new());
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].windows.len(), 2);
+        assert_eq!(group_apps(&raw, vec![], 1, &mut Vec::new()).len(), 1);
+        assert_ne!(exe_identity(current), exe_identity(r"D:\Other\Zalo\Zalo.exe"));
+        assert_ne!(exe_identity(current), exe_identity(r"C:\Apps\Zalo\Zalo-26.11.20\plugins\ZaloCall.exe"));
+    }
+
+    #[test]
+    fn chrome_launches_picker_or_the_selected_profile_not_an_arbitrary_window() {
+        let exe = r"C:\Chrome\chrome.exe";
+        assert_eq!(browser_command(exe, None).unwrap().1, ["--profile-picker"]);
+        assert_eq!(browser_command(exe, Some(&profile("Profile 5"))).unwrap().1, ["--profile-directory=Profile 5", "--new-window"]);
+        assert!(browser_command(r"C:\Apps\Zalo.exe", None).is_none());
+    }
+
+    #[test]
+    fn chrome_profile_arguments_round_trip_with_spaces_and_trailing_backslashes() {
+        let args = vec!["chrome.exe".into(), "--profile-directory=Profile 5".into(), "--user-data-dir=C:\\Browser Data\\".into(), "a\"b".into()];
+        assert_eq!(command_args(&quote_args(&args)), args);
+        let parsed = profile_from_args(&args).unwrap();
+        assert_eq!(parsed.directory, "Profile 5");
+        assert_eq!(parsed.user_data_dir.as_deref(), Some("C:\\Browser Data\\"));
+        assert!(profile("../Other").validate().is_err());
+        assert!(BrowserProfile { user_data_dir: Some(r"\\server\share".into()), ..profile("Default") }.validate().is_err());
+    }
+
+    #[test]
+    fn old_saved_pins_load_without_browser_metadata() {
+        let pin: Pin = serde_json::from_str(r#"{"target":"chrome.exe","name":"Chrome","iconKey":"chrome.exe","exe":"chrome.exe"}"#).unwrap();
+        assert!(pin.browser_profile.is_none());
+        assert_eq!(pin.id(), "chrome.exe");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_dock_browser_and_zalo_identity() {
+        let apps = list_apps();
+        let chrome: Vec<_> = apps.iter().filter(|a| a.exe_path.as_deref().is_some_and(is_chrome)).collect();
+        assert!(chrome.iter().any(|a| a.pinned_path.is_some() && a.browser_profile.is_none() && a.windows.is_empty()), "no main Chrome launcher");
+        assert!(chrome.iter().any(|a| a.browser_profile.is_some() && !a.windows.is_empty()), "no running Chrome profile");
+        let zalo: Vec<_> = apps.iter().filter(|a| a.exe_path.as_ref().is_some_and(|exe| exe_identity(exe).ends_with(r"\zalo.exe"))).collect();
+        assert_eq!(zalo.len(), 1, "Zalo should appear once");
+        assert!(!zalo[0].windows.is_empty());
+        println!("Chrome: {} entries; Zalo: {} entry, {} windows", chrome.len(), zalo.len(), zalo[0].windows.len());
+        for app in chrome.iter().filter(|a| a.browser_profile.is_some()) {
+            assert!(icon_data_url(&app.icon_key).is_some(), "Chrome profile icon unavailable");
+        }
+    }
+
+    #[test]
+    fn taskbar_pins_ignore_isolated_appdata() {
+        const CHILD: &str = "WINGLASS_TEST_PINNED_PROFILE";
+        if std::env::var_os(CHILD).is_some() {
+            let expected = super::super::app_search::known_folder(&windows::Win32::UI::Shell::FOLDERID_UserPinned)
+                .expect("Windows pinned folder")
+                .join("TaskBar");
+            assert_eq!(pinned_dir().expect("taskbar pin folder"), expected);
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", "win32::apps_enum::tests::taskbar_pins_ignore_isolated_appdata"])
+            .env("APPDATA", std::env::temp_dir().join("winglass-isolated-pins-test"))
+            .env(CHILD, "1")
+            .output()
+            .expect("isolated profile test process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
 
     #[test]
     fn path_style_aumids_resolve_to_their_exe() {

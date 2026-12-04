@@ -26,7 +26,7 @@ import { LiveIsland } from "./LiveIsland";
 import { openSettings } from "./ui";
 import { createPortal } from "react-dom";
 import { getHub, useHub } from "../engine/DataHub";
-import { GLASS_TINTS, SIZE_ORDER, SIZES, THEMES, THEME_ORDER, concentric, frostPreset } from "../engine/ThemeEngine";
+import { GLASS_TINTS, SIZE_ORDER, SIZES, THEME_SELECTION_ORDER, concentric, frostPreset, resolveTheme, taskbarAppearanceForTheme, taskbarFrost } from "../engine/ThemeEngine";
 import { LANGUAGES, useI18n } from "../i18n";
 import { pushCapture, useHitRegion } from "../lib/hitRegions";
 import { GLASS_BULGE, MAG_HEADROOM, attachMagnifier } from "../lib/magnify";
@@ -64,6 +64,7 @@ const SIDE_SCALE = 1.25;
 /** Preview of the floating player under the cursor while the music tile is pulled out (fixed: never clipped). */
 function TearGhost(props: { x: number; y: number; out: boolean }) {
   const media = useHub((s) => s.media);
+  const appearance = useHub((s) => taskbarAppearanceForTheme(s.settings?.theme ?? "liquid-glass", s.taskbarAppearance));
   return createPortal(
     <div
       aria-hidden
@@ -73,21 +74,21 @@ function TearGhost(props: { x: number; y: number; out: boolean }) {
         top: props.y - 30,
         width: 330,
         height: 60,
-        background: "rgb(22 22 26 / 0.94)",
-        border: "1px solid rgb(255 255 255 / 0.1)",
-        color: "#fff",
+        background: appearance ? "var(--lb-menu)" : "rgb(22 22 26 / 0.94)",
+        border: appearance ? "var(--lb-border)" : "1px solid rgb(255 255 255 / 0.1)",
+        color: appearance ? "var(--lb-text)" : "#fff",
         opacity: props.out ? 0.95 : 0.6,
         transform: `scale(${props.out ? 1 : 0.9})`,
         transition: "opacity 140ms ease, transform 140ms ease",
         boxShadow: "0 10px 28px rgb(0 0 0 / 0.45)",
       }}
     >
-      <div className="flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-[8px]" style={{ background: "rgb(255 255 255 / 0.08)" }}>
+      <div className="flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-[8px]" style={{ background: appearance ? "var(--lb-card-hover)" : "rgb(255 255 255 / 0.08)" }}>
         {media.thumbnail && <img src={media.thumbnail} alt="" className="h-full w-full object-cover" draggable={false} />}
       </div>
       <div className="min-w-0 flex-1 leading-tight">
         <div className="truncate text-[13px] font-semibold">{media.title}</div>
-        <div className="truncate text-[11.5px]" style={{ color: "rgb(255 255 255 / 0.6)" }}>{media.artist}</div>
+        <div className="truncate text-[11.5px]" style={{ color: appearance ? "var(--lb-muted)" : "rgb(255 255 255 / 0.6)" }}>{media.artist}</div>
       </div>
     </div>,
     document.body,
@@ -121,6 +122,7 @@ function swallowNextClick(): void {
 
 export function DockContainer() {
   const settings = useSettings();
+  const appearance = useHub((s) => taskbarAppearanceForTheme(s.settings?.theme ?? "liquid-glass", s.taskbarAppearance));
   const i18n = useI18n();
   const { t } = i18n;
   const position = useHub((s) => s.position);
@@ -177,33 +179,36 @@ export function DockContainer() {
   useHitRegion(pillRef, !fullscreen);
   useHitRegion(headroomRef, !fullscreen && magnifying);
 
-  const theme = THEMES[settings?.theme ?? "liquid-glass"] ?? THEMES["liquid-glass"];
+  const theme = useMemo(() => resolveTheme(settings?.theme ?? "liquid-glass", appearance), [settings?.theme, appearance]);
   const size = SIZES[settings?.size ?? "medium"];
-  // Mode Clear: no bar surface (and no glass capture), every widget floats in its own capsule.
-  const clear = settings?.clearMode ?? false;
-  // « Effet de bulle »: solid themes also run the shader (over a flat colour) so their capsule can swell.
-  const bulgeOn = settings?.glassBulge ?? true;
-  const glass = !clear && (theme.usesGlassShader || bulgeOn);
-  // The live capture follows the main dock only: extra docks paint the theme's surface.
-  const solid = theme.usesGlassShader && !isExtraDock ? undefined : theme.surface;
-  const music = useAmbientColors(settings?.musicAmbiance ?? false);
-  // Cover-art colours while music plays (Ambiance Musique), the chosen glass tint otherwise.
-  // Pure OLED Black takes no tint: no cover-art or glass-tint colour on its rim.
-  const ambient = theme.id === "black" ? GLASS_TINTS.clear : music.length > 0 ? music : (GLASS_TINTS[settings?.glassTint ?? "clear"] ?? GLASS_TINTS.clear);
+  const clear = settings?.theme !== "system" && !appearance?.highContrast && (settings?.clearMode ?? false);
+  const effectsAllowed = !appearance || (appearance.transparency && !appearance.highContrast);
+  // Transparency Effects / Contrast Themes override both live glass and a solid theme's bulge.
+  const bulgeOn = effectsAllowed && (settings?.glassBulge ?? true);
+  const glass = effectsAllowed && !clear && (theme.usesGlassShader || bulgeOn);
+  // The live capture follows the main dock only: extra docks paint the same system surface.
+  const liveGlass = glass && theme.usesGlassShader && !isExtraDock;
+  const solid = liveGlass ? undefined : theme.surface;
+  // Do not decode cover art for a palette that Windows will override anyway.
+  const music = useAmbientColors(!appearance && (settings?.musicAmbiance ?? false));
+  const ambient = appearance || theme.id === "black" ? GLASS_TINTS.clear : music.length > 0 ? music : (GLASS_TINTS[settings?.glassTint ?? "clear"] ?? GLASS_TINTS.clear);
   const refraction = settings?.glassRefraction ?? 1;
   const frost = useMemo(() => {
-    const preset = frostPreset(settings?.theme, settings?.glassFrostLevel);
-    // Pure OLED Black keeps the bulge but no rim, glint or haze: the shader paints it #000.
-    const pure = settings?.theme === "black" ? { rim: 0, pure: 1 } : {};
-    return { ...preset, refraction: preset.refraction * refraction, ...pure };
-  }, [settings?.theme, settings?.glassFrostLevel, refraction]);
+    // Native surfaces use the neutral glass optics, not a legacy theme's colour/frost floor.
+    const preset = frostPreset(theme.id, settings?.glassFrostLevel);
+    // Pure OLED Black is a manual theme only; never black out the taskbar shader.
+    const pure = !appearance && settings?.theme === "black" ? { rim: 0, pure: 1 } : {};
+    return taskbarFrost({ ...preset, refraction: preset.refraction * refraction, ...pure }, appearance);
+  }, [appearance, settings?.theme, settings?.glassFrostLevel, refraction]);
   // Settings › Apparence dial; cards stay concentric (radius − padding − 1, never below 8).
   // Never rounder than a full capsule: the SDF and the concentric cards both assume r <= height / 2.
   const dockRadius = Math.min(settings?.dockRadius ?? size.radius, size.height / 2);
 
   useEffect(() => {
-    if (clear) setGlassActive(false);
-  }, [clear]);
+    if (!glass) setGlassActive(false);
+    // Drop shader state when the source changes/unmounts so the CSS fallback is never transparent.
+    return () => setGlassActive(false);
+  }, [glass, liveGlass]);
 
   // ------------------------------------------------------------ layout load / sync / persist
 
@@ -226,27 +231,41 @@ export function DockContainer() {
   // ------------------------------------------------------------ liquid glass capture rect
 
   useEffect(() => {
-    if (!glass) return;
+    if (!liveGlass) return;
     const pill = pillRef.current;
     if (!pill) return;
+    let alive = true;
     const report = () => {
-      const dpr = window.devicePixelRatio || 1;
+      // Nothing is captured after cleanup or while hidden behind a fullscreen app.
+      if (!alive || getHub().fullscreen) return;
       const r = pill.getBoundingClientRect();
-      // Nothing is captured while hidden behind a fullscreen app.
-      if (getHub().fullscreen) return;
-      void ipc.setGlassRect([r.left * dpr, r.top * dpr, r.width * dpr, r.height * dpr]).catch(() => undefined);
+      void ipc.setGlassRect([r.left, r.top, r.width, r.height]).catch(() => undefined);
     };
     const ro = new ResizeObserver(report);
     ro.observe(pill);
     report();
-    const off = subscribe("dock:layout", () => window.setTimeout(report, 50));
+    let delayed = 0;
+    const off = subscribe("dock:layout", () => {
+      if (!alive) return;
+      window.clearTimeout(delayed);
+      delayed = window.setTimeout(report, 50);
+    });
+    const onTransitionEnd = (event: TransitionEvent) => {
+      if (event.target === pill && event.propertyName === "transform") report();
+    };
+    window.addEventListener("resize", report);
+    pill.addEventListener("transitionend", onTransitionEnd);
     const t = window.setInterval(report, 2000);
     return () => {
+      alive = false;
       ro.disconnect();
       off();
+      window.clearTimeout(delayed);
+      window.removeEventListener("resize", report);
+      pill.removeEventListener("transitionend", onTransitionEnd);
       window.clearInterval(t);
     };
-  }, [glass, position, settings?.size]);
+  }, [liveGlass, position, settings?.size]);
 
   // ------------------------------------------------------------ wheel -> horizontal scroll with inertia
 
@@ -446,7 +465,7 @@ export function DockContainer() {
         id: "style",
         label: t("menu.style"),
         icon: Palette,
-        submenu: THEME_ORDER.map((id) => ({
+        submenu: THEME_SELECTION_ORDER.map((id) => ({
           id: `theme-${id}`,
           label: t(`theme.${id}.name`),
           checked: settings?.theme === id,
@@ -502,12 +521,21 @@ export function DockContainer() {
   useEffect(() => {
     const pill = pillRef.current;
     if (!pill) return;
-    return attachMagnifier(pill, {
+    const detach = attachMagnifier(pill, {
       edge: () => positionRef.current,
       bulge: () => bulgeRef.current,
       label: magLabelRef.current,
       onActiveChange: setMagnifying,
     });
+    let disposed = false;
+    const listening = getCurrentWindow().listen<[number, number]>("dock:pointer-sync", ({ payload: [clientX, clientY] }) => {
+      if (!disposed) document.dispatchEvent(new PointerEvent("pointermove", { clientX, clientY, bubbles: true, pointerType: "mouse" }));
+    });
+    return () => {
+      disposed = true;
+      void listening.then((unlisten) => unlisten());
+      detach();
+    };
   }, []);
 
   const onContextMenu = (e: React.MouseEvent) => {
@@ -551,7 +579,7 @@ export function DockContainer() {
               ? "transform 260ms cubic-bezier(0.4, 0, 1, 1), opacity 220ms ease-in, filter 220ms ease-in"
               : "transform 460ms cubic-bezier(0.22, 1.18, 0.36, 1), opacity 260ms ease-out, filter 320ms ease-out"
           }, background-color 220ms ease, border-color 220ms ease, box-shadow 220ms ease, --lb-amb-1 600ms ease, --lb-amb-2 600ms ease, --lb-amb-3 600ms ease`,
-    background: glass ? (glassActive ? "transparent" : solid ? undefined : "rgba(22, 22, 26, 0.72)") : undefined,
+    background: glass ? (glassActive ? "transparent" : appearance ? theme.surface : solid ? undefined : "rgba(22, 22, 26, 0.72)") : undefined,
     // The shader paints its own rim light; the CSS border is only for the fallback surface.
     borderColor: glass && glassActive ? "transparent" : undefined,
     backdropFilter: theme.usesGlassShader ? "none" : undefined,
@@ -590,8 +618,8 @@ export function DockContainer() {
             key={solid ? "solid" : "live"}
             radius={dockRadius}
             frost={frost}
-            ambient={theme.id === "black" ? GLASS_TINTS.clear : solid ? music : ambient}
-            tintFill={music.length > 0 ? 0 : 1}
+            ambient={appearance || theme.id === "black" ? GLASS_TINTS.clear : solid ? music : ambient}
+            tintFill={appearance || music.length > 0 ? 0 : 1}
             bulge={bulgeOn}
             solid={solid}
             onActiveChange={setGlassActive}

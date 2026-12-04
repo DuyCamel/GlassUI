@@ -7,7 +7,7 @@ use tauri::{AppHandle, Emitter};
 use windows::Devices::Radios::{Radio, RadioAccessStatus, RadioKind, RadioState};
 use windows::Networking::Connectivity::NetworkInformation;
 use windows::Networking::NetworkOperators::{
-    NetworkOperatorTetheringManager, TetheringOperationStatus, TetheringOperationalState,
+    NetworkOperatorTetheringManager, TetheringCapability, TetheringOperationStatus, TetheringOperationalState,
 };
 use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, WPARAM};
 use windows::Win32::Globalization::{GetLocaleInfoW, LOCALE_SISO639LANGNAME2};
@@ -21,7 +21,7 @@ use windows::Win32::Networking::WinSock::AF_UNSPEC;
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoSetProxyBlanket,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CoUninitialize,
     EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
@@ -379,30 +379,94 @@ impl Wmi {
 // Radios & hotspot (WinRT)
 // ---------------------------------------------------------------------------------------------
 
+/// Each successful CoInitializeEx (including S_FALSE) needs a matching CoUninitialize on
+/// this thread. Construct the guard only on success, never for RPC_E_CHANGED_MODE or another error.
+struct RadioComApartment;
+
+impl RadioComApartment {
+    fn init() -> Result<Self, String> {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().map_err(|e| e.to_string())?;
+        Ok(Self)
+    }
+}
+
+impl Drop for RadioComApartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+/// Fresh readback, independent of the telemetry sampler's cached five-sample radio snapshot.
+/// Run on a blocking thread: WinRT radio enumeration waits for its asynchronous operation.
+pub fn get_radio_states() -> Result<RadioStatus, String> {
+    let _com = RadioComApartment::init()?;
+    let (wifi, bluetooth) = radio_states();
+    Ok(RadioStatus { wifi, bluetooth, hotspot: hotspot_state() })
+}
+
+/// A kind is on if any adapter is on; off only if every adapter was successfully read as off.
+fn any_radio_on(states: &[Option<bool>]) -> Option<bool> {
+    if states.contains(&Some(true)) {
+        Some(true)
+    } else if states.is_empty() || states.contains(&None) {
+        None
+    } else {
+        Some(false)
+    }
+}
+
 fn radio_states() -> (Option<bool>, Option<bool>) {
-    let mut wifi = None;
-    let mut bluetooth = None;
+    let mut wifi = Vec::new();
+    let mut bluetooth = Vec::new();
     if let Ok(radios) = Radio::GetRadiosAsync().and_then(|op| op.join()) {
         for radio in radios {
-            let on = radio.State().map(|s| s == RadioState::On).unwrap_or(false);
-            match radio.Kind() {
-                Ok(RadioKind::WiFi) => wifi = Some(wifi.unwrap_or(false) || on),
-                Ok(RadioKind::Bluetooth) => bluetooth = Some(bluetooth.unwrap_or(false) || on),
+            let states = match radio.Kind() {
+                Ok(RadioKind::WiFi) => &mut wifi,
+                Ok(RadioKind::Bluetooth) => &mut bluetooth,
+                _ => continue,
+            };
+            states.push(match radio.State() {
+                Ok(RadioState::On) => Some(true),
+                Ok(RadioState::Off | RadioState::Disabled) => Some(false),
+                _ => None,
+            });
+        }
+    }
+    (any_radio_on(&wifi), any_radio_on(&bluetooth))
+}
+
+fn tethering_manager() -> Option<NetworkOperatorTetheringManager> {
+    // Sharing may still belong to a different profile after the default route changes.
+    // Prefer an existing session so both readback and StopTetheringAsync address that session.
+    let mut transitioning = None;
+    if let Ok(profiles) = NetworkInformation::GetConnectionProfiles() {
+        for profile in profiles {
+            let Ok(manager) = NetworkOperatorTetheringManager::CreateFromConnectionProfile(&profile) else { continue };
+            match manager.TetheringOperationalState() {
+                Ok(TetheringOperationalState::On) => return Some(manager),
+                Ok(TetheringOperationalState::InTransition) => transitioning = Some(manager),
                 _ => {}
             }
         }
     }
-    (wifi, bluetooth)
-}
-
-fn tethering_manager() -> Option<NetworkOperatorTetheringManager> {
+    if transitioning.is_some() {
+        return transitioning;
+    }
     let profile = NetworkInformation::GetInternetConnectionProfile().ok()?;
+    if NetworkOperatorTetheringManager::GetTetheringCapabilityFromConnectionProfile(&profile).ok()? != TetheringCapability::Enabled {
+        // Unsupported / policy-blocked is unavailable (null), not an actionable "off" tile.
+        return None;
+    }
     NetworkOperatorTetheringManager::CreateFromConnectionProfile(&profile).ok()
 }
 
 fn hotspot_state() -> Option<bool> {
-    let manager = tethering_manager()?;
-    manager.TetheringOperationalState().ok().map(|s| s == TetheringOperationalState::On)
+    match tethering_manager()?.TetheringOperationalState().ok()? {
+        TetheringOperationalState::On => Some(true),
+        TetheringOperationalState::Off => Some(false),
+        // Unknown and InTransition are not stable on/off states; a later read can confirm them.
+        _ => None,
+    }
 }
 
 /// `kind`: "wifi" | "bluetooth". Must run on a thread with COM initialised (MTA).
@@ -822,6 +886,28 @@ pub fn top_processes(top: usize) -> TopProcesses {
 pub fn details() -> SystemDetails {
     static GPU_NAME: Lazy<Option<String>> = Lazy::new(|| gpu_adapter().map(|g| g.0));
     SystemDetails { cores: CORES.lock().clone(), top_memory: top_memory(), drives: drives(), gpu_name: GPU_NAME.clone() }
+}
+
+#[cfg(test)]
+mod radio_tests {
+    use super::*;
+
+    #[test]
+    fn radio_readback_preserves_unknown_states() {
+        assert_eq!(any_radio_on(&[]), None);
+        assert_eq!(any_radio_on(&[None]), None);
+        assert_eq!(any_radio_on(&[Some(false), None]), None);
+        assert_eq!(any_radio_on(&[Some(false), Some(false)]), Some(false));
+        assert_eq!(any_radio_on(&[Some(false), None, Some(true)]), Some(true));
+    }
+
+    #[test]
+    fn radio_readback_serializes_the_existing_nullable_model() {
+        let states = RadioStatus { wifi: Some(true), bluetooth: Some(false), hotspot: None };
+        assert_eq!(serde_json::to_value(states).unwrap(), serde_json::json!({
+            "wifi": true, "bluetooth": false, "hotspot": null,
+        }));
+    }
 }
 
 #[cfg(test)]

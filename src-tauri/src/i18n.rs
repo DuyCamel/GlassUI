@@ -1,4 +1,4 @@
-//! Backend-side strings (tray menu, window titles, native toasts) in the 13 UI languages. Everything
+//! Backend-side strings (tray menu, window titles, native toasts) in the 14 UI languages. Everything
 //! else is localized in the webviews (`src/i18n/translations.ts`); keep the two in sync when wording
 //! changes. The table is `[[&str; TEXTS]; LANGS]`: a missing translation does not compile.
 
@@ -17,11 +17,12 @@ pub enum Lang {
     Ko,
     Zh,
     Nl,
+    Vi,
 }
 
 /// Settings codes (`Settings.language`), same order as `Lang`.
-const CODES: [&str; 13] = ["fr", "en", "es", "de", "tr", "ar", "ja", "pt", "it", "ru", "ko", "zh", "nl"];
-const LANGS: [Lang; 13] = [Lang::Fr, Lang::En, Lang::Es, Lang::De, Lang::Tr, Lang::Ar, Lang::Ja, Lang::Pt, Lang::It, Lang::Ru, Lang::Ko, Lang::Zh, Lang::Nl];
+const CODES: [&str; 14] = ["fr", "en", "es", "de", "tr", "ar", "ja", "pt", "it", "ru", "ko", "zh", "nl", "vi"];
+const LANGS: [Lang; 14] = [Lang::Fr, Lang::En, Lang::Es, Lang::De, Lang::Tr, Lang::Ar, Lang::Ja, Lang::Pt, Lang::It, Lang::Ru, Lang::Ko, Lang::Zh, Lang::Nl, Lang::Vi];
 
 impl Lang {
     /// Case-insensitive like the UI's `normalizeLang`; French for anything unknown.
@@ -43,7 +44,7 @@ pub enum Text {
 }
 
 /// One row per `Lang`, one column per `Text`, in declaration order.
-const TABLE: [[&str; 8]; 13] = [
+const TABLE: [[&str; 8]; 14] = [
     // fr
     [
         "Paramètres…",
@@ -187,6 +188,17 @@ const TABLE: [[&str; 8]; 13] = [
         "Windows-taakbalk teruggezet",
         "Ctrl + Alt + Shift + R · WinGlass blijft actief",
     ],
+    // vi
+    [
+        "Cài đặt…",
+        "Thêm tiện ích…",
+        "Khôi phục thanh tác vụ Windows",
+        "Khôi phục thanh tác vụ Windows và thoát",
+        "Thêm tiện ích",
+        "Cài đặt WinGlass",
+        "Đã khôi phục thanh tác vụ Windows",
+        "Ctrl + Alt + Shift + R · WinGlass vẫn đang chạy",
+    ],
 ];
 
 pub fn tr(lang: Lang, text: Text) -> &'static str {
@@ -216,6 +228,8 @@ mod tests {
         }
         assert_eq!(Lang::parse("EN"), Lang::En);
         assert_eq!(Lang::parse("de"), Lang::De);
+        assert_eq!(Lang::parse("vi"), Lang::Vi);
+        assert_eq!(Lang::parse("VI"), Lang::Vi);
         assert_eq!(Lang::parse(""), Lang::Fr);
         assert_eq!(Lang::parse("xx"), Lang::Fr);
     }
@@ -297,6 +311,7 @@ mod tests {
             ("ko", pairs(include_str!("../../src/i18n/locales/ko.ts"), "= {")),
             ("zh", pairs(include_str!("../../src/i18n/locales/zh.ts"), "= {")),
             ("nl", pairs(include_str!("../../src/i18n/locales/nl.ts"), "= {")),
+            ("vi", pairs(include_str!("../../src/i18n/locales/vi.ts"), "= {")),
         ];
         assert_eq!(locales.len() + 1, CODES.len(), "a UI language has no dictionary here");
         let en_map: std::collections::HashMap<_, _> = en.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
@@ -319,6 +334,8 @@ mod tests {
         assert_eq!(tr(Lang::Fr, Text::TrayRestoreQuit), "Restaurer la barre des tâches et quitter");
         assert_eq!(tr(Lang::En, Text::TrayRestoreQuit), "Restore Windows Taskbar & Quit");
         assert_eq!(tr(Lang::De, Text::TraySettings), "Einstellungen…");
+        assert_eq!(tr(Lang::Vi, Text::TraySettings), "Cài đặt…");
+        assert_eq!(tr(Lang::Vi, Text::TrayRestoreQuit), "Khôi phục thanh tác vụ Windows và thoát");
         assert_ne!(tr(Lang::Fr, Text::TraySettings), tr(Lang::En, Text::TraySettings));
     }
 }

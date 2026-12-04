@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use once_cell::sync::Lazy;
 use parking_lot::{Condvar, Mutex};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 use windows::Win32::Foundation::{HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
@@ -51,12 +51,17 @@ use super::FrameBuffer;
 /// Last logged AcquireNextFrame failure code (0 = none), so a failing loop logs once.
 static LAST_ERROR: AtomicI32 = AtomicI32::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Only System mode follows Windows' transparency toggle; high contrast always takes precedence.
+static FOLLOW_SYSTEM: AtomicBool = AtomicBool::new(false);
+/// Last observed effective capture gate; reopening it must rearm frozen snapshots exactly once.
+static CAPTURE_ALLOWED: AtomicBool = AtomicBool::new(true);
 /// « Visible dans les captures »: the dock glass refracts one snapshot instead of the live desktop.
 static SNAPSHOT: AtomicBool = AtomicBool::new(false);
 /// The snapshot for the current rect is taken: the dock is capturable again and nothing is duplicated.
 static SNAP_DONE: AtomicBool = AtomicBool::new(false);
-/// When the exclusion went back on for a new snapshot (DWM applies it on a later composition).
-static SNAP_ARMED: Lazy<Mutex<Instant>> = Lazy::new(|| Mutex::new(Instant::now()));
+/// Configuration transitions and frame completion share this guard, never GPU readback.
+/// Lock order: configuration, then CAPTURE_RECT / PANEL_TARGET / LATEST / PANEL. Drop it before wake().
+static CAPTURE_STATE: Lazy<Mutex<CaptureState>> = Lazy::new(|| Mutex::new(CaptureState::new(Instant::now())));
 /// Wait this long after re-excluding the dock before taking the snapshot, so it is not in it.
 const SNAP_SETTLE: Duration = Duration::from_millis(150);
 /// Dock hidden behind a fullscreen app: nothing to composite, so nothing to capture.
@@ -73,7 +78,7 @@ static WAKE: Lazy<(Mutex<()>, Condvar)> = Lazy::new(|| (Mutex::new(()), Condvar:
 static DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// Settings window ("panel"): its screen rect, its latest frame, and whether it needs a full frame.
-static PANEL_RECT: Lazy<Mutex<Option<RECT>>> = Lazy::new(|| Mutex::new(None));
+static PANEL_TARGET: Lazy<Mutex<(isize, Option<RECT>)>> = Lazy::new(|| Mutex::new((0, None)));
 static PANEL: Lazy<Mutex<FrameBuffer>> = Lazy::new(|| Mutex::new(FrameBuffer::empty()));
 static PANEL_FORCE: AtomicBool = AtomicBool::new(true);
 /// The region behind Settings changed but was not refreshed yet (pointer over it, or throttled).
@@ -96,16 +101,66 @@ const PARK_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long AcquireNextFrame blocks (in the kernel) waiting for the desktop to change.
 const ACQUIRE_TIMEOUT_MS: u32 = 250;
 
+struct CaptureState {
+    generation: u64,
+    /// Panel work is independent of dock rect / pause / snapshot changes.
+    panel_generation: u64,
+    armed_at: Instant,
+}
+
+impl CaptureState {
+    fn new(now: Instant) -> Self {
+        Self { generation: 0, panel_generation: 0, armed_at: now }
+    }
+
+    fn invalidate(&mut self, now: Instant) {
+        self.generation = self.generation.wrapping_add(1);
+        self.armed_at = now;
+    }
+
+    fn invalidate_panel(&mut self) {
+        self.panel_generation = self.panel_generation.wrapping_add(1);
+    }
+
+    fn settled(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.armed_at) >= SNAP_SETTLE
+    }
+
+    fn accepts_completion(&self, generation: u64, active: bool, snapshot: bool, has_frame: bool, now: Instant) -> bool {
+        self.generation == generation && active && has_frame && (!snapshot || self.settled(now))
+    }
+}
+
+struct CaptureTargets {
+    generation: u64,
+    panel_generation: u64,
+    dock: Option<RECT>,
+    panel: Option<RECT>,
+    dock_force: bool,
+    panel_force: bool,
+    dock_ready: bool,
+}
+
+/// A manual theme keeps its effects when Windows transparency is off; high contrast overrides both modes.
+fn allows_capture(follow_system: bool, appearance: crate::win32::appearance::TaskbarAppearance) -> bool {
+    appearance.high_contrast.is_none() && (!follow_system || appearance.transparency)
+}
+
+/// Consult only the cached appearance, never Windows preferences on the capture hot path.
+fn capture_allowed() -> bool {
+    allows_capture(FOLLOW_SYSTEM.load(Ordering::SeqCst), crate::win32::appearance::latest())
+}
+
 /// Run `f` on the latest frame, if there is one.
 pub fn with_latest<T>(f: impl FnOnce(&FrameBuffer) -> T) -> Option<T> {
     let frame = LATEST.lock();
-    (frame.seq != 0).then(|| f(&frame))
+    (frame.seq != 0 && capture_allowed()).then(|| f(&frame))
 }
 
 /// Run `f` on the latest Settings-window frame, if there is one.
 pub fn with_panel<T>(f: impl FnOnce(&FrameBuffer) -> T) -> Option<T> {
     let frame = PANEL.lock();
-    (frame.seq != 0).then(|| f(&frame))
+    (frame.seq != 0 && capture_allowed()).then(|| f(&frame))
 }
 
 pub fn status() -> String {
@@ -126,107 +181,147 @@ fn wake() {
 
 /// What to capture: the dock region (liquid-glass theme, known rect, visible dock) and the
 /// Settings window region (while it is open).
-fn targets() -> (Option<RECT>, Option<RECT>) {
-    let frozen = SNAPSHOT.load(Ordering::SeqCst) && SNAP_DONE.load(Ordering::SeqCst);
-    let dock = if !ENABLED.load(Ordering::SeqCst) || PAUSED.load(Ordering::SeqCst) || frozen { None } else { *CAPTURE_RECT.lock() };
-    (dock, *PANEL_RECT.lock())
+fn select_targets(allowed: bool, enabled: bool, paused: bool, frozen: bool, dock: Option<RECT>, panel: Option<RECT>) -> (Option<RECT>, Option<RECT>) {
+    if !allowed { return (None, None); }
+    (if enabled && !paused && !frozen { dock } else { None }, panel)
 }
 
-/// Track the Settings window (`hwnd`, screen-space physical `rect`): exclude it from capture and
-/// capture what is behind it. `None` (window destroyed) stops and frees the frame.
+fn targets() -> CaptureTargets {
+    let mut state = CAPTURE_STATE.lock();
+    // Observe appearance changes even if the worker beats the configure() callback to them.
+    let allowed = refresh_gate(&mut state);
+    let snapshot = SNAPSHOT.load(Ordering::SeqCst);
+    let frozen = snapshot && SNAP_DONE.load(Ordering::SeqCst);
+    let (dock, panel) = select_targets(allowed, ENABLED.load(Ordering::SeqCst), PAUSED.load(Ordering::SeqCst), frozen, *CAPTURE_RECT.lock(), PANEL_TARGET.lock().1);
+    CaptureTargets {
+        generation: state.generation,
+        panel_generation: state.panel_generation,
+        dock,
+        panel,
+        dock_force: FORCE_FULL.load(Ordering::SeqCst),
+        panel_force: PANEL_FORCE.load(Ordering::SeqCst),
+        dock_ready: !snapshot || state.settled(Instant::now()),
+    }
+}
+
+/// Retain the requested panel rect even when the effective appearance gate suppresses effects,
+/// so an already-open Settings/menu resumes automatically without moving or reopening the window.
+/// `None` (window destroyed/menu closed) stops and frees the frame.
 pub fn set_panel(hwnd: isize, rect: Option<RECT>) {
     let rect = rect.filter(|_| live_supported());
-    if rect.is_some() && hwnd != 0 {
-        let hwnd = HWND(hwnd as *mut core::ffi::c_void);
-        unsafe {
-            let mut current = 0u32;
-            if GetWindowDisplayAffinity(hwnd, &mut current).is_err() || current != WDA_EXCLUDEFROMCAPTURE.0 {
-                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-            }
-        }
+    let target = (if rect.is_some() { hwnd } else { 0 }, rect);
+    let mut state = CAPTURE_STATE.lock();
+    let previous = {
+        let mut current = PANEL_TARGET.lock();
+        if *current == target { return; }
+        std::mem::replace(&mut *current, target)
+    };
+    state.invalidate_panel();
+    if previous.0 != 0 && previous.0 != target.0 && previous.0 != DOCK_HWND.load(Ordering::SeqCst) {
+        set_window_affinity(previous.0, false);
     }
-    let mut current = PANEL_RECT.lock();
-    if *current == rect {
-        return;
-    }
-    *current = rect;
-    drop(current);
-    if rect.is_none() {
-        let mut frame = PANEL.lock();
-        frame.seq = 0;
-        frame.bgra = Vec::new();
+    apply_affinity();
+    if rect.is_none() || !capture_allowed() {
+        *PANEL.lock() = FrameBuffer::empty();
     }
     PANEL_FORCE.store(true, Ordering::SeqCst);
+    drop(state);
     wake();
 }
 
 /// Screen-space physical rect behind the dock pill.
 pub fn set_rect(rect: RECT) {
+    let mut state = CAPTURE_STATE.lock();
     let mut current = CAPTURE_RECT.lock();
     if *current != Some(rect) {
         *current = Some(rect);
-        FORCE_FULL.store(true, Ordering::SeqCst);
         drop(current);
-        rearm_snapshot();
+        rearm_snapshot(&mut state);
+        drop(state);
         wake();
     }
 }
 
 /// Pause while the dock is hidden behind a fullscreen app; resume with a fresh full frame.
 pub fn set_paused(paused: bool) {
+    let mut state = CAPTURE_STATE.lock();
     if PAUSED.swap(paused, Ordering::SeqCst) != paused {
-        FORCE_FULL.store(true, Ordering::SeqCst);
-        if !paused {
-            rearm_snapshot();
-        }
+        rearm_snapshot(&mut state);
+        drop(state);
         wake();
     }
 }
 
 /// Exclude the dock from capture while live glass is on (so the duplication sees what is behind
 /// it, never the dock itself), and clear the exclusion otherwise. Idempotent.
-fn apply_affinity() {
-    let raw = DOCK_HWND.load(Ordering::SeqCst);
-    if raw == 0 {
-        return;
-    }
+fn set_window_affinity(raw: isize, excluded: bool) {
+    if raw == 0 { return; }
     let hwnd = HWND(raw as *mut core::ffi::c_void);
-    let frozen = SNAPSHOT.load(Ordering::SeqCst) && SNAP_DONE.load(Ordering::SeqCst);
-    let wanted = if ENABLED.load(Ordering::SeqCst) && !frozen { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+    let wanted = if excluded { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
     unsafe {
         let mut current = 0u32;
-        if GetWindowDisplayAffinity(hwnd, &mut current).is_ok() && current == wanted.0 {
-            return;
-        }
+        if GetWindowDisplayAffinity(hwnd, &mut current).is_ok() && current == wanted.0 { return; }
         let _ = SetWindowDisplayAffinity(hwnd, wanted);
     }
 }
 
+/// The Start menu may share the dock's HWND: either active capture needs its exclusion.
+/// Caller holds CAPTURE_STATE, so affinity cannot race a snapshot completion or rearm.
+fn apply_affinity() {
+    let dock = DOCK_HWND.load(Ordering::SeqCst);
+    let (panel, rect) = *PANEL_TARGET.lock();
+    let allowed = capture_allowed() && live_supported();
+    let frozen = SNAPSHOT.load(Ordering::SeqCst) && SNAP_DONE.load(Ordering::SeqCst);
+    let panel_active = allowed && rect.is_some();
+    set_window_affinity(dock, allowed && ENABLED.load(Ordering::SeqCst) && !frozen || panel_active && panel == dock);
+    if panel != dock { set_window_affinity(panel, panel_active); }
+}
+
 /// Called from the 500 ms watcher: re-assert the wanted affinity if a style change dropped it.
 pub fn verify_affinity() {
+    let mut state = CAPTURE_STATE.lock();
+    let generation = state.generation;
+    refresh_gate(&mut state);
     if ENABLED.load(Ordering::SeqCst) {
         apply_affinity();
     }
+    let changed = generation != state.generation;
+    drop(state);
+    if changed { wake(); }
 }
 
-/// Snapshot mode: exclude the dock again and take a fresh snapshot (new rect, resume, mode switch).
-fn rearm_snapshot() {
-    if SNAPSHOT.load(Ordering::SeqCst) && SNAP_DONE.swap(false, Ordering::SeqCst) {
-        *SNAP_ARMED.lock() = Instant::now();
-        FORCE_FULL.store(true, Ordering::SeqCst);
-        apply_affinity();
+/// Invalidate every in-flight dock frame, even when no snapshot has completed yet.
+/// Caller already holds CAPTURE_STATE; apply exclusion BEFORE starting DWM's settle interval.
+fn rearm_snapshot(state: &mut CaptureState) {
+    SNAP_DONE.store(false, Ordering::SeqCst);
+    FORCE_FULL.store(true, Ordering::SeqCst);
+    apply_affinity();
+    state.invalidate(Instant::now());
+}
+
+/// Observe effective-gate transitions under the same guard as completion. Never wakes while locked.
+fn refresh_gate(state: &mut CaptureState) -> bool {
+    let allowed = capture_allowed();
+    if CAPTURE_ALLOWED.swap(allowed, Ordering::SeqCst) != allowed {
+        rearm_snapshot(state);
+        state.invalidate_panel();
+        PANEL_FORCE.store(true, Ordering::SeqCst);
+        if !allowed {
+            *LATEST.lock() = FrameBuffer::empty();
+            *PANEL.lock() = FrameBuffer::empty();
+        }
     }
+    allowed
 }
 
 /// « Visible dans les captures » on / off.
 pub fn set_snapshot(enabled: bool) {
+    let mut state = CAPTURE_STATE.lock();
     if SNAPSHOT.swap(enabled, Ordering::SeqCst) == enabled {
         return;
     }
-    SNAP_DONE.store(false, Ordering::SeqCst);
-    *SNAP_ARMED.lock() = Instant::now();
-    FORCE_FULL.store(true, Ordering::SeqCst);
-    apply_affinity();
+    rearm_snapshot(&mut state);
+    drop(state);
     wake();
 }
 
@@ -249,26 +344,34 @@ pub fn live_supported() -> bool {
 }
 
 /// Toggle capture and the dock's capture exclusion together.
-pub fn set_enabled(app: &AppHandle, enabled: bool) {
+pub fn set_enabled(dock_hwnd: Option<isize>, enabled: bool, follow_system: bool) {
+    // Remember theme intent, not the current Windows gate: the final target/affinity gates use
+    // the cache directly, so a racing configuration can never leave capture permanently disabled.
     let enabled = enabled && live_supported();
-    let was = ENABLED.swap(enabled, Ordering::SeqCst);
-    if was == enabled {
-        return;
+    let mut state = CAPTURE_STATE.lock();
+    let hwnd_changed = dock_hwnd.is_some_and(|raw| DOCK_HWND.swap(raw, Ordering::SeqCst) != raw);
+    let mode_changed = FOLLOW_SYSTEM.swap(follow_system, Ordering::SeqCst) != follow_system;
+    let allowed = capture_allowed();
+    let enabled_changed = ENABLED.swap(enabled, Ordering::SeqCst) != enabled;
+    let gate_changed = CAPTURE_ALLOWED.swap(allowed, Ordering::SeqCst) != allowed;
+    // A mode switch must retain/rearm its own intent even if both modes are currently allowed.
+    let changed = enabled_changed || gate_changed || mode_changed || hwnd_changed;
+    if changed {
+        rearm_snapshot(&mut state);
+        state.invalidate_panel();
+        PANEL_FORCE.store(true, Ordering::SeqCst);
+    } else {
+        // Also re-apply the Settings/menu gate when the dock was already disabled by its theme.
+        apply_affinity();
     }
-    FORCE_FULL.store(true, Ordering::SeqCst);
-    if let Some(dock) = app.get_webview_window("dock") {
-        if let Ok(raw) = dock.hwnd() {
-            DOCK_HWND.store(raw.0 as isize, Ordering::SeqCst);
-        }
+    if !enabled || !allowed {
+        *LATEST.lock() = FrameBuffer::empty();
     }
-    apply_affinity();
-    if !enabled {
-        // Leaving liquid glass: drop the frame and give its memory back.
-        let mut frame = LATEST.lock();
-        frame.seq = 0;
-        frame.bgra = Vec::new();
+    if !allowed {
+        *PANEL.lock() = FrameBuffer::empty();
     }
-    wake();
+    drop(state);
+    if changed { wake(); }
 }
 
 struct Capture {
@@ -279,6 +382,8 @@ struct Capture {
     /// One reused staging texture per region (0 = dock, 1 = Settings window).
     staging: [Option<(ID3D11Texture2D, u32, u32)>; 2],
     metadata: Vec<u8>,
+    /// Dock pixels stay private until their configuration generation is validated after readback.
+    dock_scratch: Vec<u8>,
     /// Settings frame being built; swapped with the published buffer (no per-frame allocation).
     scratch: Vec<u8>,
 }
@@ -338,7 +443,7 @@ impl Capture {
             let device = device.ok_or("no D3D11 device")?;
             let context = context.ok_or("no D3D11 context")?;
             let duplication = output.DuplicateOutput(&device).map_err(|e| format!("DuplicateOutput: {e}"))?;
-            Ok(Capture { device, context, duplication, desktop: desc.DesktopCoordinates, staging: [None, None], metadata: Vec::new(), scratch: Vec::new() })
+            Ok(Capture { device, context, duplication, desktop: desc.DesktopCoordinates, staging: [None, None], metadata: Vec::new(), dock_scratch: Vec::new(), scratch: Vec::new() })
         }
     }
 
@@ -413,17 +518,17 @@ impl Capture {
         Ok(tex)
     }
 
-    /// Copy the dock region into the shared, reused frame buffer. Returns the new sequence number,
-    /// or `None` when the pixels are identical to the frame already published.
+    /// Stage the dock region privately. Returns whether the pixels differ from the published frame;
+    /// the caller must validate the configuration generation before publishing them.
     ///
     /// The identity check is what keeps the capture idle: the dock repainting its own glass makes
     /// DWM report the dock rect as dirty even though the dock is excluded from the captured image,
     /// so without it every published frame would trigger a repaint, which triggers a "changed"
     /// frame, and so on at `MAX_FPS` forever.
-    fn read_region(&mut self, frame_tex: &ID3D11Texture2D, local: &RECT, inner: [u32; 4], slot: usize, target: &Mutex<FrameBuffer>) -> Result<Option<u64>, String> {
+    fn read_region(&mut self, frame_tex: &ID3D11Texture2D, local: &RECT, inner: [u32; 4]) -> Result<bool, String> {
         let w = (local.right - local.left) as u32;
         let h = (local.bottom - local.top) as u32;
-        let staging = self.staging_for(slot, w, h)?;
+        let staging = self.staging_for(0, w, h)?;
         let region = D3D11_BOX {
             left: local.left as u32,
             top: local.top as u32,
@@ -437,39 +542,36 @@ impl Capture {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map_err(|e| format!("Map: {e}"))?;
             let row_bytes = w as usize * 4;
-            let mut frame = target.lock();
+            let frame = LATEST.lock();
             let src = mapped.pData as *const u8;
             let row = |y: usize| std::slice::from_raw_parts(src.add(y * mapped.RowPitch as usize), row_bytes);
             let same_size = frame.seq != 0 && frame.inner == inner && frame.width == w && frame.height == h && frame.bgra.len() == row_bytes * h as usize;
             if same_size && frame.bgra.chunks_exact(row_bytes).enumerate().all(|(y, old)| old == row(y)) {
                 self.context.Unmap(&staging, 0);
-                return Ok(None);
+                return Ok(false);
             }
-            // No-op (no allocation) unless the dock rect changed size.
-            frame.bgra.resize(row_bytes * h as usize, 0);
-            for (y, out) in frame.bgra.chunks_exact_mut(row_bytes).enumerate() {
+            drop(frame);
+            // No-op (no allocation) unless the dock rect changed size. Never publish during readback:
+            // a disabled/reopened generation must not leave stale pixels in LATEST, even briefly.
+            self.dock_scratch.resize(row_bytes * h as usize, 0);
+            for (y, out) in self.dock_scratch.chunks_exact_mut(row_bytes).enumerate() {
                 out.copy_from_slice(row(y));
             }
             self.context.Unmap(&staging, 0);
-            frame.width = w;
-            frame.height = h;
-            frame.inner = inner;
-            frame.seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-            Ok(Some(frame.seq))
+            Ok(true)
         }
     }
 
-    /// The Settings region, downsampled to RGBA into `PANEL` with its mean luminance. `pointer` (output-
-    /// local px): a baked-in cursor to paint over. `inner` is in full-resolution window px. `None` when
-    /// the pixels match the published frame.
-    fn read_panel(&mut self, frame_tex: &ID3D11Texture2D, local: &RECT, inner: [u32; 4], pointer: Option<(i32, i32)>) -> Result<Option<u64>, String> {
+    /// Stage the Settings region, downsampled to RGBA. `pointer` (output-local px) is a baked-in
+    /// cursor to paint over. Publication waits for the independent panel generation to be checked.
+    fn read_panel(&mut self, frame_tex: &ID3D11Texture2D, local: &RECT, pointer: Option<(i32, i32)>) -> Result<bool, String> {
         let w = (local.right - local.left) as u32;
         let h = (local.bottom - local.top) as u32;
         let staging = self.staging_for(1, w, h)?;
         let region = D3D11_BOX { left: local.left as u32, top: local.top as u32, front: 0, right: local.right as u32, bottom: local.bottom as u32, back: 1 };
         let (w2, h2) = (w as usize / PANEL_SCALE, h as usize / PANEL_SCALE);
         if w2 == 0 || h2 == 0 {
-            return Ok(None);
+            return Ok(false);
         }
         unsafe {
             self.context.CopySubresourceRegion(&staging, 0, 0, 0, 0, frame_tex, 0, Some(&region));
@@ -486,18 +588,7 @@ impl Capture {
             let (lx, ly) = (px - local.left, py - local.top);
             fill_from_above(&mut self.scratch, w2, h2, ((lx + x0) / s, (ly + y0) / s, (lx + x1) / s, (ly + y1) / s));
         }
-        let inner = inner.map(|v| v / PANEL_SCALE as u32);
-        let mut frame = PANEL.lock();
-        if frame.seq != 0 && frame.width as usize == w2 && frame.height as usize == h2 && frame.inner == inner && frame.bgra == self.scratch {
-            return Ok(None);
-        }
-        std::mem::swap(&mut frame.bgra, &mut self.scratch);
-        frame.width = w2 as u32;
-        frame.height = h2 as u32;
-        frame.inner = inner;
-        frame.lum = mean_luminance(&frame.bgra, w2, h2);
-        frame.seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-        Ok(Some(frame.seq))
+        Ok(true)
     }
 }
 
@@ -564,13 +655,17 @@ pub fn start(app: AppHandle) {
             let mut capture: Option<Capture> = None;
             let mut last_panel = Instant::now() - PANEL_MIN_INTERVAL;
             loop {
-                let (dock, panel) = targets();
+                // The generation and both selected targets are one configuration snapshot, taken
+                // before creating/acquiring a GPU frame. No configuration guard spans GPU work.
+                let requested = targets();
+                let (dock, panel) = (requested.dock, requested.panel);
                 let Some(anchor) = dock.or(panel) else {
                     // Fully paused: release the duplication + device and park until woken.
                     capture = None;
-                    set_status(if PAUSED.load(Ordering::SeqCst) && ENABLED.load(Ordering::SeqCst) { "paused (fullscreen)" } else { "idle" });
+                    set_status(if !capture_allowed() { "idle (appearance effects disabled)" } else if PAUSED.load(Ordering::SeqCst) && ENABLED.load(Ordering::SeqCst) { "paused (fullscreen)" } else { "idle" });
                     let mut guard = WAKE.0.lock();
-                    if targets() == (None, None) {
+                    let pending = targets();
+                    if pending.dock.is_none() && pending.panel.is_none() {
                         WAKE.1.wait_for(&mut guard, PARK_TIMEOUT);
                     }
                     continue;
@@ -584,10 +679,12 @@ pub fn start(app: AppHandle) {
                     let cy = (anchor.top + anchor.bottom) / 2;
                     !contains_point(&c.desktop, cx, cy)
                 });
-                if capture.is_none() || stale {
+                let recreated = capture.is_none() || stale;
+                if recreated {
                     match Capture::create(&anchor) {
                         Ok(c) => {
                             capture = Some(c);
+                            let _state = CAPTURE_STATE.lock();
                             FORCE_FULL.store(true, Ordering::SeqCst);
                             PANEL_FORCE.store(true, Ordering::SeqCst);
                             set_status("running");
@@ -602,11 +699,12 @@ pub fn start(app: AppHandle) {
                 }
                 let Some(cap) = capture.as_mut() else { continue };
                 // Dock: a margin around the pill; `inner` tells the shader where the pill is.
-                let dock_region = dock.and_then(|rect| Some((cap.local_rect(&inflate(&rect, BLUR_MARGIN))?, cap.local_rect(&rect)?)));
+                // A settling snapshot must not delay the independent Settings capture.
+                let dock_region = dock.filter(|_| requested.dock_ready).and_then(|rect| Some((cap.local_rect(&inflate(&rect, BLUR_MARGIN))?, cap.local_rect(&rect)?)));
                 // Settings: exactly its own rect (clamped to this output).
                 let panel_region = panel.and_then(|rect| cap.local_rect(&rect).map(|local| (local, rect)));
                 if dock_region.is_none() && panel_region.is_none() {
-                    std::thread::sleep(Duration::from_millis(200));
+                    std::thread::sleep(Duration::from_millis(if dock.is_some() && !requested.dock_ready { 30 } else { 200 }));
                     continue;
                 }
 
@@ -616,13 +714,8 @@ pub fn start(app: AppHandle) {
                 // A forced refresh (new rect, resume) cannot wait for the desktop to change: a static
                 // desktop never presents again, so the duplication is re-created below — its first
                 // AcquireNextFrame always returns the complete current image.
-                let dock_force = dock_region.is_some() && FORCE_FULL.load(Ordering::SeqCst);
-                // Snapshot mode: give DWM time to apply the exclusion before taking the picture.
-                if dock_force && SNAPSHOT.load(Ordering::SeqCst) && SNAP_ARMED.lock().elapsed() < SNAP_SETTLE {
-                    std::thread::sleep(Duration::from_millis(30));
-                    continue;
-                }
-                let panel_force = panel_region.is_some() && PANEL_FORCE.load(Ordering::SeqCst);
+                let dock_force = dock_region.is_some() && (requested.dock_force || recreated);
+                let panel_force = panel_region.is_some() && (requested.panel_force || recreated);
                 let forced = dock_force || panel_force;
                 let timeout = if forced { 100 } else { ACQUIRE_TIMEOUT_MS };
                 match unsafe { cap.duplication.AcquireNextFrame(timeout, &mut info, &mut resource) } {
@@ -647,20 +740,52 @@ pub fn start(app: AppHandle) {
                     }
                 }
 
+                // A Windows setting may have changed while AcquireNextFrame blocked. Do not copy
+                // another frame; release all GPU resources on the next (parked) iteration.
+                let allowed = {
+                    let mut state = CAPTURE_STATE.lock();
+                    refresh_gate(&mut state)
+                };
+                if !allowed {
+                    drop(resource);
+                    let _ = unsafe { cap.duplication.ReleaseFrame() };
+                    continue;
+                }
                 let presented = info.AccumulatedFrames > 0 && info.LastPresentTime != 0;
                 let texture = resource.as_ref().and_then(|r| r.cast::<ID3D11Texture2D>().ok());
                 if let (Some(texture), Some((local, pill))) = (texture.as_ref(), dock_region) {
                     if dock_force || (presented && cap.region_changed(&info, &local)) {
-                        match cap.read_region(texture, &local, inner_rect(&local, &pill), 0, &LATEST) {
-                            Ok(seq) => {
-                                FORCE_FULL.store(false, Ordering::SeqCst);
-                                if let Some(seq) = seq {
-                                    let _ = app.emit_to("dock", "glass:frame", seq);
-                                }
-                                // Snapshot taken: the dock shows in captures again, the duplication parks.
-                                if dock_force && SNAPSHOT.load(Ordering::SeqCst) {
-                                    SNAP_DONE.store(true, Ordering::SeqCst);
-                                    apply_affinity();
+                        let inner = inner_rect(&local, &pill);
+                        match cap.read_region(texture, &local, inner) {
+                            Ok(changed) => {
+                                let mut state = CAPTURE_STATE.lock();
+                                let allowed = refresh_gate(&mut state);
+                                let snapshot = SNAPSHOT.load(Ordering::SeqCst);
+                                let active = allowed && ENABLED.load(Ordering::SeqCst) && !PAUSED.load(Ordering::SeqCst)
+                                    && !(snapshot && SNAP_DONE.load(Ordering::SeqCst));
+                                let mut frame = LATEST.lock();
+                                let has_frame = if changed { !cap.dock_scratch.is_empty() } else { frame.seq != 0 && !frame.bgra.is_empty() };
+                                if state.accepts_completion(requested.generation, active, snapshot, has_frame, Instant::now()) {
+                                    // Stale readbacks never reach LATEST or consume a newer force flag.
+                                    // An unchanged result is accepted only if LATEST still contains pixels.
+                                    if changed {
+                                        std::mem::swap(&mut frame.bgra, &mut cap.dock_scratch);
+                                        frame.width = (local.right - local.left) as u32;
+                                        frame.height = (local.bottom - local.top) as u32;
+                                        frame.inner = inner;
+                                        frame.seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+                                    }
+                                    let seq = changed.then_some(frame.seq);
+                                    drop(frame);
+                                    FORCE_FULL.store(false, Ordering::SeqCst);
+                                    if let Some(seq) = seq {
+                                        let _ = app.emit_to("dock", "glass:frame", seq);
+                                    }
+                                    // Snapshot taken: the dock shows in captures again, the duplication parks.
+                                    if dock_force && snapshot {
+                                        SNAP_DONE.store(true, Ordering::SeqCst);
+                                        apply_affinity();
+                                    }
                                 }
                             }
                             Err(err) => set_status(&format!("error: {err}")),
@@ -679,15 +804,36 @@ pub fn start(app: AppHandle) {
                         // `inner` = where the captured (output-clamped) area sits inside the window.
                         let screen = RECT { left: local.left + cap.desktop.left, top: local.top + cap.desktop.top, right: local.right + cap.desktop.left, bottom: local.bottom + cap.desktop.top };
                         let baked = pointer.map(|(x, y)| (x - cap.desktop.left, y - cap.desktop.top));
-                        match cap.read_panel(texture, &local, inner_rect(&rect, &screen), baked) {
-                            Ok(seq) => {
-                                PANEL_FORCE.store(false, Ordering::SeqCst);
-                                PANEL_PENDING.store(false, Ordering::SeqCst);
-                                last_panel = Instant::now();
-                                if let Some(seq) = seq {
-                                    let _ = app.emit_to("settings", "glass:panel", seq);
+                        match cap.read_panel(texture, &local, baked) {
+                            Ok(true) => {
+                                let mut state = CAPTURE_STATE.lock();
+                                let allowed = refresh_gate(&mut state);
+                                if state.panel_generation == requested.panel_generation && allowed {
+                                    let (w, h) = ((local.right - local.left) as usize / PANEL_SCALE, (local.bottom - local.top) as usize / PANEL_SCALE);
+                                    let inner = inner_rect(&rect, &screen).map(|v| v / PANEL_SCALE as u32);
+                                    let mut frame = PANEL.lock();
+                                    let same = frame.seq != 0 && frame.width as usize == w && frame.height as usize == h && frame.inner == inner && frame.bgra == cap.scratch;
+                                    let seq = if same {
+                                        None
+                                    } else {
+                                        std::mem::swap(&mut frame.bgra, &mut cap.scratch);
+                                        frame.width = w as u32;
+                                        frame.height = h as u32;
+                                        frame.inner = inner;
+                                        frame.lum = mean_luminance(&frame.bgra, w, h);
+                                        frame.seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+                                        Some(frame.seq)
+                                    };
+                                    drop(frame);
+                                    PANEL_FORCE.store(false, Ordering::SeqCst);
+                                    PANEL_PENDING.store(false, Ordering::SeqCst);
+                                    last_panel = Instant::now();
+                                    if let Some(seq) = seq {
+                                        let _ = app.emit_to("settings", "glass:panel", seq);
+                                    }
                                 }
                             }
+                            Ok(false) => {}
                             Err(err) => set_status(&format!("error: {err}")),
                         }
                     }
@@ -713,6 +859,109 @@ pub fn start(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configuration_change_rejects_an_in_flight_frame_even_after_the_new_generation_settles() {
+        let started = Instant::now();
+        let mut state = CaptureState::new(started);
+        let in_flight = state.generation;
+        let acquired = started + SNAP_SETTLE;
+        assert!(state.accepts_completion(in_flight, true, true, true, acquired));
+
+        // The frame is already in AcquireNextFrame / Map when a configuration change rearms it.
+        state.invalidate(acquired);
+        let completed = acquired + SNAP_SETTLE;
+        assert!(!state.accepts_completion(in_flight, true, true, true, completed));
+        assert!(!state.accepts_completion(in_flight, true, false, true, completed));
+        assert!(state.accepts_completion(state.generation, true, true, true, completed));
+    }
+
+    #[test]
+    fn closing_and_reopening_the_gate_restarts_settling_without_a_completed_snapshot() {
+        let started = Instant::now();
+        let mut state = CaptureState::new(started);
+        let in_flight = state.generation;
+        // No SNAP_DONE prerequisite: even a never-completed initial snapshot needs a fresh arm.
+        let closed = started + SNAP_SETTLE + Duration::from_millis(1);
+        state.invalidate(closed);
+        let reopened = closed + SNAP_SETTLE + Duration::from_secs(1);
+        state.invalidate(reopened);
+        let current = state.generation;
+
+        assert!(!state.settled(reopened));
+        assert!(!state.accepts_completion(current, true, true, true, reopened + SNAP_SETTLE - Duration::from_millis(1)));
+        assert!(state.accepts_completion(current, true, true, true, reopened + SNAP_SETTLE));
+        assert!(!state.accepts_completion(in_flight, true, true, true, reopened + SNAP_SETTLE));
+        // A live (non-snapshot) dock need not wait for DWM's snapshot settle interval.
+        assert!(state.accepts_completion(current, true, false, true, reopened));
+    }
+
+    #[test]
+    fn an_empty_or_inactive_completion_cannot_consume_the_forced_snapshot() {
+        let started = Instant::now();
+        let state = CaptureState::new(started);
+        let completed = started + SNAP_SETTLE;
+        // read_region can report unchanged, then a configuration clear can leave no LATEST.
+        assert!(!state.accepts_completion(state.generation, true, true, false, completed));
+        // Disabled, paused and disallowed targets all produce an inactive completion.
+        assert!(!state.accepts_completion(state.generation, false, true, true, completed));
+        assert!(!state.accepts_completion(state.generation, false, false, true, completed));
+        assert!(state.accepts_completion(state.generation, true, true, true, completed));
+    }
+
+    #[test]
+    fn panel_generation_is_independent_of_dock_rearming() {
+        let started = Instant::now();
+        let mut state = CaptureState::new(started);
+        let panel = state.panel_generation;
+        state.invalidate(started + Duration::from_millis(1));
+        assert_eq!(state.panel_generation, panel);
+        let dock = state.generation;
+        let armed_at = state.armed_at;
+        state.invalidate_panel();
+        assert_ne!(state.panel_generation, panel);
+        assert_eq!(state.generation, dock);
+        assert_eq!(state.armed_at, armed_at);
+    }
+
+    #[test]
+    fn capture_gate_always_respects_high_contrast_and_only_system_follows_transparency() {
+        use crate::win32::appearance::{HighContrast, TaskbarAppearance};
+
+        let high = HighContrast { background: [0; 3], foreground: [255; 3], highlight: [0, 120, 215], highlight_text: [255; 3] };
+        for (follow_system, transparency, allowed_without_high_contrast) in [
+            (false, false, true),
+            (false, true, true),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            for high_contrast in [None, Some(high)] {
+                let appearance = TaskbarAppearance { transparency, high_contrast, ..Default::default() };
+                assert_eq!(
+                    allows_capture(follow_system, appearance),
+                    high_contrast.is_none() && allowed_without_high_contrast,
+                    "follow_system={follow_system}, transparency={transparency}, high_contrast={high_contrast:?}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn capture_gate_blocks_dock_and_panel_for_every_capture_mode() {
+        let rect = Some(RECT { left: 0, top: 0, right: 100, bottom: 100 });
+        for enabled in [false, true] {
+            for paused in [false, true] {
+                for frozen in [false, true] {
+                    assert_eq!(select_targets(false, enabled, paused, frozen, rect, rect), (None, None));
+                }
+            }
+        }
+        assert_eq!(select_targets(true, true, false, false, rect, rect), (rect, rect));
+        // Existing themes / fullscreen / snapshot only gate the dock, not an open Settings/menu.
+        assert_eq!(select_targets(true, false, false, false, rect, rect), (None, rect));
+        assert_eq!(select_targets(true, true, true, false, rect, rect), (None, rect));
+        assert_eq!(select_targets(true, true, false, true, rect, rect), (None, rect));
+    }
 
     #[test]
     fn inner_rect_locates_the_pill_inside_the_padded_capture() {

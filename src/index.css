@@ -608,6 +608,19 @@ html[data-hidden="true"] *::after {
   filter: drop-shadow(0 1px 1.5px rgb(0 0 0 / calc(0.65 * (1 - var(--glass-contrast-boost, 0)))));
 }
 
+html[data-system-appearance="true"] .lb-pill[data-glass="live"] {
+  --lb-text: inherit;
+  --lb-muted: inherit;
+  --lb-faint: inherit;
+  text-shadow: none;
+}
+html[data-system-appearance="true"] .lb-pill[data-glass="live"] svg {
+  filter: none;
+}
+html[data-system-appearance="true"] .lb-pill[data-glass="live"] .lb-ambient {
+  display: none;
+}
+
 /* ---------------------------------------------------------------- full-bleed album art */
 
 .lb-media-cover,
@@ -764,10 +777,7 @@ html[data-hidden="true"] *::after {
 
 /* ---------------------------------------------------------------- Window previews (app icon hover) */
 
-/* Slides between adjacent icons instead of re-opening. */
-.lb-preview {
-  transition: left 220ms cubic-bezier(0.2, 0.9, 0.3, 1);
-}
+/* DWM thumbnails are composited separately, so the frame must not animate its geometry. */
 .lb-preview-card {
   background: var(--lb-menu);
   border: 1px solid rgb(255 255 255 / 0.12);
@@ -775,26 +785,6 @@ html[data-hidden="true"] *::after {
   backdrop-filter: blur(30px) saturate(170%);
   -webkit-backdrop-filter: blur(30px) saturate(170%);
   color: var(--lb-text);
-}
-.lb-preview-up {
-  transform-origin: bottom center;
-  animation: lb-preview-in-up 170ms cubic-bezier(0.2, 0.9, 0.3, 1.1);
-}
-.lb-preview-down {
-  transform-origin: top center;
-  animation: lb-preview-in-down 170ms cubic-bezier(0.2, 0.9, 0.3, 1.1);
-}
-@keyframes lb-preview-in-up {
-  from {
-    opacity: 0;
-    transform: translateY(8px) scale(0.97);
-  }
-}
-@keyframes lb-preview-in-down {
-  from {
-    opacity: 0;
-    transform: translateY(-8px) scale(0.97);
-  }
 }
 .lb-preview-item {
   transition: background-color 140ms ease;
@@ -1609,6 +1599,70 @@ html[data-eco="true"] .lb-frame-preset {
   .lgs-flash {
     animation-duration: 0.01s;
   }
+}
+
+/* Native Windows appearance supplies the palette to every surface, without per-window glass capture. */
+html[data-system-appearance="true"] .lgs {
+  --lb-text: inherit;
+  --lb-muted: inherit;
+  --lb-faint: inherit;
+  --lb-card: inherit;
+  --lb-card-hover: inherit;
+  --lb-track: inherit;
+  --lb-menu: inherit;
+  --lb-border: inherit;
+  --g-hair: var(--lb-track);
+  --g-title-shadow: none;
+  background: var(--lb-surface);
+  text-shadow: none;
+}
+html[data-system-appearance="true"] .lgs .lgs-main,
+html[data-system-appearance="true"] .lgs .lgs-side {
+  --lb-text: inherit;
+  --lb-muted: inherit;
+  --lb-faint: inherit;
+  backdrop-filter: none;
+}
+html[data-system-appearance="true"] .lgs .lgs-main {
+  background: var(--lb-surface);
+  box-shadow: none;
+}
+html[data-system-appearance="true"] .lgs .lgs-side {
+  background: var(--lb-menu);
+  border: var(--lb-border);
+}
+html[data-system-appearance="true"] .lgs .lgs-glass {
+  background: var(--lb-card);
+  border: var(--lb-border);
+  box-shadow: none;
+  backdrop-filter: none;
+}
+html[data-system-appearance="true"] .lgs-primary {
+  background: var(--lb-accent);
+  color: var(--lb-accent-text, #fff);
+  box-shadow: none;
+}
+html[data-system-appearance="true"] .lgw-choice {
+  color: var(--lb-text);
+  background: var(--lb-card);
+  border: var(--lb-border);
+  box-shadow: none;
+}
+html[data-system-appearance="true"] .lgw-choice[aria-checked="true"] {
+  border-color: var(--lb-accent);
+  background: color-mix(in srgb, var(--lb-accent) 20%, var(--lb-card));
+}
+html[data-system-appearance="true"] .lgw-stage {
+  background: var(--lb-card);
+  box-shadow: none;
+}
+html[data-system-appearance="true"] .lgw-dock {
+  background: var(--lb-surface);
+  box-shadow: 0 0 0 1px var(--lb-card-border);
+}
+
+html[data-system-appearance="true"] [style*="background: var(--lb-accent)"] {
+  color: var(--lb-accent-text) !important;
 }
 
 /* Image Frame: a grab strip on the right edge (wider than it looks), a short bar shown on hover. */

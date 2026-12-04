@@ -1,4 +1,5 @@
 pub mod app_search;
+pub mod appearance;
 pub mod bluetooth;
 pub mod brightness;
 pub mod desktops;
@@ -25,6 +26,7 @@ pub mod usb;
 pub mod window_previews;
 pub mod telemetry;
 pub mod window_manager;
+pub mod wallpaper;
 pub mod wifi;
 pub mod win_key;
 

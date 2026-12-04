@@ -166,8 +166,8 @@ const POUR: (f32, f32, f32, f32) = (0.32, 0.0, 0.15, 1.0);
 const FAR_START: f32 = 0.22;
 const NEAR_START: f32 = 0.06;
 const NEAR_END: f32 = 0.88;
-/// Restore: time is eased with a fast launch and a soft landing.
-pub(crate) const RESTORE_EASE: (f32, f32, f32, f32) = (0.16, 1.0, 0.3, 1.0);
+/// Restore accelerates from rest before easing into the landed window.
+pub(crate) const RESTORE_EASE: (f32, f32, f32, f32) = (0.25, 0.0, 0.3, 1.0);
 
 /// Genie frame at progress `p` (0 = the window as it is, 1 = inside the icon), solved with the icon
 /// below the window (a dock on top is the mirror image). Computed once per frame.
@@ -671,17 +671,19 @@ pub(crate) fn run_frames(ms: u64, reverse: bool, ease: Option<(f32, f32, f32, f3
         let start = Instant::now();
         let total = Duration::from_millis(ms);
         let mut last_cost = Duration::from_millis(2);
+        let mut progress = 0.0f32;
         loop {
             // Sample the animation at the vblank this frame will actually be shown on: the first one
             // after the updates are sent (last frame's cost + margin), not the moment the loop woke
             // up — that drifts by a few ms per frame and reads as micro-stutter.
             let lead = last_cost + Duration::from_micros(500);
             let shown_at = next_vblank(lead).map_or_else(|| start.elapsed(), |at| at.saturating_duration_since(start));
-            let k = (shown_at.as_secs_f32() / total.as_secs_f32()).min(1.0);
+            let k = (shown_at.as_secs_f32() / total.as_secs_f32()).clamp(progress, 1.0);
+            progress = k;
             let e = ease.map_or(k, |c| if k >= 1.0 { 1.0 } else { bezier(c, k) });
             let t = Instant::now();
             draw(if reverse { 1.0 - e } else { e });
-            last_cost = t.elapsed();
+            last_cost = last_cost.mul_f32(0.75) + t.elapsed().mul_f32(0.25);
             unsafe {
                 let mut msg = MSG::default();
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -1113,6 +1115,13 @@ mod tests {
         assert!(bezier(PINCH, 0.05) > 0.15);
         // The pour starts gently (ease-in): no jolt where it joins the pinch.
         assert!(bezier(POUR, 0.05) < 0.02);
+    }
+
+    #[test]
+    fn restore_accelerates_without_a_first_frame_jump() {
+        assert!(bezier(RESTORE_EASE, 1.0 / 60.0) < 0.01);
+        assert!(bezier(RESTORE_EASE, 0.5) > 0.5);
+        assert!(bezier(RESTORE_EASE, 0.99) > 0.999);
     }
 
     #[test]

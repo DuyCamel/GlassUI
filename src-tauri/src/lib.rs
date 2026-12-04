@@ -37,6 +37,7 @@ pub struct AppState {
 pub fn restore_and_quit(app: &AppHandle, reason: &str) {
     win32::exit_log(&format!("quit: {reason}"));
     win32::win_key::set_enabled(app, None);
+    win32::wallpaper::shutdown(app);
     taskbar::restore_for_exit();
     win32::arm_exit_watchdog();
     app.exit(0);
@@ -131,6 +132,7 @@ pub fn run() {
 
     win32::install_crash_guards();
     taskbar::init();
+    win32::appearance::init(); // seed the cache before Tauri can create a frontend
     win32::guardian::spawn();
 
     // winglass's async work is a handful of HTTPS polls and short blocking commands: two workers
@@ -169,10 +171,14 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,
+            commands::get_taskbar_appearance,
             commands::update_settings,
             commands::get_dock_layout,
             commands::set_hit_regions,
             commands::overlay_ready,
+            commands::wallpaper_snapshot,
+            commands::wallpaper_ready,
+            commands::wallpaper_failed,
             commands::snap_dock_to_cursor,
             commands::set_dock_position,
             commands::set_taskbar_mode,
@@ -220,6 +226,7 @@ pub fn run() {
             commands::media_pause,
             commands::media_open_source,
             commands::get_screen_time,
+            commands::get_radio_states,
             commands::set_radio,
             commands::set_hotspot,
             commands::power_action,
@@ -286,6 +293,14 @@ pub fn run() {
             commands::export_recipe,
         ])
         .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } if win32::wallpaper::is_wallpaper_label(window.label()) => {
+                // A desktop child is neither the main dock nor a settings modal. Never route
+                // Explorer's teardown / WM_CLOSE through the application's quit handler.
+                api.prevent_close();
+                if let Ok(native) = window.hwnd() {
+                    win32::wallpaper::on_close_requested(window.app_handle(), window.label(), native.0 as isize);
+                }
+            }
             WindowEvent::CloseRequested { api, .. } => {
                 // Picker / settings are created on demand and simply close (their webview is
                 // destroyed with them). Closing the dock or toast overlay (Alt+F4, `taskkill`)
@@ -296,7 +311,12 @@ pub fn run() {
                 }
             }
             // Settings refracts the desktop behind it: the capture follows the window.
-            WindowEvent::Moved(_) | WindowEvent::Resized(_) if window.label() == "settings" => window_manager::track_panel(window),
+            WindowEvent::Moved(_) | WindowEvent::Resized(_) if window.label() == "settings" => {
+                window_manager::track_panel(window);
+                win32::wallpaper::refresh_pause(window.app_handle());
+            }
+            WindowEvent::Focused(_) => win32::wallpaper::refresh_pause(window.app_handle()),
+            WindowEvent::Destroyed if win32::wallpaper::is_wallpaper_label(window.label()) => win32::wallpaper::on_destroyed(window.app_handle(), window.label()),
             WindowEvent::Destroyed if window.label() == "toast" => window_manager::on_toast_destroyed(window.app_handle()),
             WindowEvent::Destroyed => {
                 if window_manager::modal_spec(window.label(), Lang::Fr).is_some() {
@@ -326,7 +346,11 @@ pub fn run() {
             });
 
             let sentinel_handle = handle.clone();
-            sentinel::start(Box::new(move |event| match event {
+            // Demand may be set before the sentinel HWND exists; start seeds its owning thread.
+            sentinel::set_wallpaper_demand(settings.wallpaper.enabled);
+            sentinel::start(Box::new(move |event| {
+                win32::wallpaper::on_event(&sentinel_handle, event);
+                match event {
                 SentinelEvent::EmergencyRestore => emergency_restore(&sentinel_handle),
                 SentinelEvent::SessionEnding => {
                     win32::exit_log("session ending (logoff / shutdown)");
@@ -334,6 +358,12 @@ pub fn run() {
                 }
                 SentinelEvent::CloseRequested => restore_and_quit(&sentinel_handle, "WM_CLOSE on the sentinel (graceful taskkill)"),
                 SentinelEvent::TaskbarRecreated => taskbar::reapply(),
+                SentinelEvent::AppearanceRefresh => {
+                    if let Some(appearance) = win32::appearance::refresh() {
+                        graphics::configure(&sentinel_handle);
+                        let _ = sentinel_handle.emit("taskbar:appearance-changed", appearance);
+                    }
+                }
                 SentinelEvent::DevicesChanged => {
                     let _ = window_manager::emit_to_docks(&sentinel_handle, "usb:changed", ());
                 }
@@ -345,16 +375,21 @@ pub fn run() {
                     window_manager::notify_foreground_changed();
                     let _ = window_manager::emit_to_docks(&sentinel_handle, "apps:foreground", hwnd as i64);
                 }
+                SentinelEvent::WallpaperVisibilityChanged | SentinelEvent::SessionLocked(_) | SentinelEvent::DisplayPowerChanged(_)
+                | SentinelEvent::Suspended(_) | SentinelEvent::PowerChanged | SentinelEvent::DisplayChanged => {}
+                }
             }));
+            // Async task (not a synchronous IPC / setup-blocking WebView2 creation).
+            if settings.wallpaper.enabled { win32::wallpaper::request_reconcile(&handle); }
 
             win32::genie::set_style(&settings.window_animation_style, &settings.window_animation_speed);
             win32::genie::set_title_bar_hook(settings.macos_window_animation);
             win32::os::set_eco_setting(settings.eco_mode);
-            window_manager::start_hit_testing();
+            window_manager::start_hit_testing(handle.clone());
             window_manager::start_fullscreen_watch(handle.clone());
             updater::start(handle.clone());
             graphics::start(handle.clone());
-            graphics::configure(&handle, settings.uses_glass_capture(), settings.capture_visible);
+            graphics::configure(&handle);
             win32::memory::start();
             win32::media_smtc::start(handle.clone());
             win32::audio::start(handle.clone());
@@ -385,6 +420,7 @@ pub fn run() {
 
     app.run(|_app, event| {
         if let RunEvent::ExitRequested { .. } | RunEvent::Exit = event {
+            win32::wallpaper::shutdown(_app);
             if matches!(event, RunEvent::Exit) {
                 win32::exit_log("run loop exit");
                 // Global hooks go before the process: each is removed on the thread that set it.

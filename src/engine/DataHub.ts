@@ -15,6 +15,7 @@ import type {
   ProviderResult,
   RevenueData,
   Settings,
+  TaskbarAppearance,
   TelemetrySample,
   UpcomingEvent,
 } from "../types/winglass";
@@ -41,6 +42,8 @@ export const EMPTY_MEDIA: MediaState = {
 
 export interface HubState {
   settings: Settings | null;
+  /** Window-local native snapshot, not part of saved preferences. */
+  taskbarAppearance: TaskbarAppearance | null;
   providers: Partial<Record<ProviderId, ProviderResult>>;
   telemetry: TelemetrySample[];
   media: MediaState;
@@ -53,6 +56,7 @@ const TELEMETRY_HISTORY = 60;
 
 let state: HubState = {
   settings: null,
+  taskbarAppearance: null,
   providers: {},
   telemetry: [],
   media: EMPTY_MEDIA,
