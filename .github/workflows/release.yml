@@ -17,6 +17,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Remove local Cargo configuration
+        shell: pwsh
+        run: Remove-Item -LiteralPath .cargo/config.toml -Force
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
