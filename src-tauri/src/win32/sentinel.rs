@@ -25,7 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetLayeredWindowAttributes, ShowWindow, SW_SHOWNOACTIVATE, DestroyWindow, PostThreadMessageW, WM_QUIT, WM_DEVICECHANGE,
     DEVICE_NOTIFY_WINDOW_HANDLE, PBT_POWERSETTINGCHANGE, WM_POWERBROADCAST,
     KillTimer, SetTimer, WM_TIMER, WM_SETTINGCHANGE, WM_THEMECHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_SYSCOLORCHANGE,
-    EVENT_OBJECT_DESTROY, EVENT_OBJECT_REORDER, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_OBJECT_DESTROY, EVENT_OBJECT_REORDER, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_DESKTOPSWITCH,
     GWL_STYLE, GetWindowLongPtrW, GetWindowThreadProcessId, PostMessageW, WS_CHILD,
     PBT_APMPOWERSTATUSCHANGE, PBT_APMSUSPEND, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
     WM_DISPLAYCHANGE, WM_WTSSESSION_CHANGE, WM_APP,
@@ -87,11 +88,18 @@ static THREAD_ID: AtomicU32 = AtomicU32::new(0);
 const APPEARANCE_TIMER: usize = 0x5747;
 static APPEARANCE_TIMER_ARMED: AtomicBool = AtomicBool::new(false);
 const WALLPAPER_TIMER: usize = 0x5748;
+const WALLPAPER_SETTLE_TIMER: usize = 0x5749;
 const WALLPAPER_DIRTY: u32 = WM_APP + 7;
 const WALLPAPER_DEMAND_CHANGED: u32 = WM_APP + 8;
 static SENTINEL_HWND: AtomicIsize = AtomicIsize::new(0);
 static WALLPAPER_TIMER_ARMED: AtomicBool = AtomicBool::new(false);
+static WALLPAPER_SETTLE_ARMED: AtomicBool = AtomicBool::new(false);
 static WALLPAPER_DEMAND: AtomicBool = AtomicBool::new(false);
+static WALLPAPER_HOOKS_READY: AtomicBool = AtomicBool::new(false);
+
+pub fn wallpaper_visibility_reliable() -> bool {
+    WALLPAPER_DEMAND.load(Ordering::SeqCst) && WALLPAPER_HOOKS_READY.load(Ordering::SeqCst)
+}
 // Claimed in the WinEvent callback BEFORE posting; held until the one-shot timer is consumed.
 static WALLPAPER_PENDING: AtomicBool = AtomicBool::new(false);
 thread_local! {
@@ -108,26 +116,38 @@ pub fn set_wallpaper_demand(enabled: bool) {
 }
 
 fn cancel_wallpaper_visibility(hwnd: HWND) {
-    unsafe { let _ = KillTimer(Some(hwnd), WALLPAPER_TIMER); }
+    unsafe {
+        let _ = KillTimer(Some(hwnd), WALLPAPER_TIMER);
+        let _ = KillTimer(Some(hwnd), WALLPAPER_SETTLE_TIMER);
+    }
     WALLPAPER_TIMER_ARMED.store(false, Ordering::SeqCst);
+    WALLPAPER_SETTLE_ARMED.store(false, Ordering::SeqCst);
     WALLPAPER_PENDING.store(false, Ordering::SeqCst);
 }
 
+const WALLPAPER_HOOK_RANGES: &[(u32, u32)] = &[
+    (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+    (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+    (EVENT_OBJECT_DESTROY, EVENT_OBJECT_REORDER),
+    (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+    (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+    (EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH),
+];
+
 fn configure_wallpaper_hooks(hwnd: HWND, enabled: bool, hooks: &mut Vec<HWINEVENTHOOK>) {
     if !enabled {
+        WALLPAPER_HOOKS_READY.store(false, Ordering::SeqCst);
         for hook in hooks.drain(..) { unsafe { let _ = UnhookWinEvent(hook); } }
         cancel_wallpaper_visibility(hwnd);
     } else if hooks.is_empty() {
-        // Own settings/modals also cover the scenery. Child-control events are filtered before
-        // posting, and there are ZERO wallpaper-specific hooks in the default disabled state.
-        for (first, last) in [
-            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
-            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_REORDER), // destroy, show, hide, z-order
-        ] {
+        // Own transparent windows still invalidate Z order; child-control noise is filtered out.
+        for &(first, last) in WALLPAPER_HOOK_RANGES {
             let hook = unsafe { SetWinEventHook(first, last, None, Some(visibility_hook), 0, 0, WINEVENT_OUTOFCONTEXT) };
             if !hook.is_invalid() { hooks.push(hook); }
         }
+        let complete = hooks.len() == WALLPAPER_HOOK_RANGES.len();
+        WALLPAPER_HOOKS_READY.store(complete, Ordering::SeqCst);
+        if !complete { eprintln!("[winglass] wallpaper visibility hooks incomplete; occlusion pause disabled"); }
     }
 }
 
@@ -159,6 +179,8 @@ fn schedule_wallpaper_visibility(hwnd: HWND) {
             dispatch(SentinelEvent::WallpaperVisibilityChanged);
         }
     }
+    // DWM bounds/cloaking can settle after the WinEvent; one trailing sample, never a poll.
+    WALLPAPER_SETTLE_ARMED.store(unsafe { SetTimer(Some(hwnd), WALLPAPER_SETTLE_TIMER, 350, None) } != 0, Ordering::SeqCst);
 }
 
 /// Seed the lock state once, after notification registration and before the message loop. Any
@@ -214,6 +236,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let _ = unsafe { KillTimer(Some(hwnd), WALLPAPER_TIMER) };
             let armed = WALLPAPER_TIMER_ARMED.swap(false, Ordering::SeqCst);
             WALLPAPER_PENDING.store(false, Ordering::SeqCst);
+            if armed && WALLPAPER_DEMAND.load(Ordering::SeqCst) { dispatch(SentinelEvent::WallpaperVisibilityChanged); }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == WALLPAPER_SETTLE_TIMER => {
+            let _ = unsafe { KillTimer(Some(hwnd), WALLPAPER_SETTLE_TIMER) };
+            let armed = WALLPAPER_SETTLE_ARMED.swap(false, Ordering::SeqCst);
             if armed && WALLPAPER_DEMAND.load(Ordering::SeqCst) { dispatch(SentinelEvent::WallpaperVisibilityChanged); }
             LRESULT(0)
         }
@@ -317,9 +345,8 @@ unsafe extern "system" fn foreground_hook(
         if pid != std::process::id() {
             LAST_EXTERNAL_FOREGROUND.store(hwnd.0 as isize, Ordering::SeqCst);
             dispatch(SentinelEvent::ForegroundChanged(hwnd.0 as isize));
-        } else {
-            post_wallpaper_visibility();
         }
+        post_wallpaper_visibility();
     }
 }
 
@@ -328,10 +355,15 @@ fn visibility_candidate(hwnd: HWND, id_object: i32, id_child: i32) -> bool {
         && unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } & WS_CHILD.0 as isize == 0
 }
 
+fn wallpaper_visibility_candidate(event: u32, hwnd: HWND, id_object: i32, id_child: i32) -> bool {
+    // Desktop-switch notifications have no HWND; their cloaking changes still affect coverage.
+    event == EVENT_SYSTEM_DESKTOPSWITCH || visibility_candidate(hwnd, id_object, id_child)
+}
+
 unsafe extern "system" fn visibility_hook(
-    _hook: HWINEVENTHOOK, _event: u32, hwnd: HWND, id_object: i32, id_child: i32, _thread: u32, _time: u32,
+    _hook: HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, id_child: i32, _thread: u32, _time: u32,
 ) {
-    if !WALLPAPER_DEMAND.load(Ordering::SeqCst) || !visibility_candidate(hwnd, id_object, id_child) { return; }
+    if !WALLPAPER_DEMAND.load(Ordering::SeqCst) || !wallpaper_visibility_candidate(event, hwnd, id_object, id_child) { return; }
     // No foreground restriction: snapped/background apps and another monitor affect the UNION.
     // Cheap style filtering rejects noisy child controls/WebView2 movement before any post/lock.
     post_wallpaper_visibility();
@@ -451,6 +483,7 @@ pub fn start(callback: Callback) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    static WALLPAPER_TEST: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
     #[test]
     fn wallpaper_visibility_coalesces_before_post_and_disabled_demand_does_no_work() {
@@ -465,6 +498,7 @@ mod tests {
 
     #[test]
     fn wallpaper_hooks_are_demand_owned_and_disable_cancels_pending_timer() {
+        let _serial = WALLPAPER_TEST.lock();
         unsafe {
             // Test-owned, hidden window; no sentinel/app launch and no desktop/taskbar mutation.
             let hwnd = CreateWindowExW(Default::default(), w!("STATIC"), w!("wallpaper-demand-test"), WS_POPUP, 0, 0, 1, 1, None, None, None, None).unwrap();
@@ -472,22 +506,68 @@ mod tests {
             configure_wallpaper_hooks(hwnd, false, &mut hooks);
             assert!(hooks.is_empty());
             configure_wallpaper_hooks(hwnd, true, &mut hooks);
-            assert_eq!(hooks.len(), 3);
+            assert_eq!(hooks.len(), WALLPAPER_HOOK_RANGES.len());
+            assert!(WALLPAPER_HOOKS_READY.load(Ordering::SeqCst));
             configure_wallpaper_hooks(hwnd, true, &mut hooks);
-            assert_eq!(hooks.len(), 3); // no duplicate hooks
+            assert_eq!(hooks.len(), WALLPAPER_HOOK_RANGES.len()); // no duplicate hooks
             WALLPAPER_TIMER_ARMED.store(true, Ordering::SeqCst);
+            WALLPAPER_SETTLE_ARMED.store(true, Ordering::SeqCst);
             WALLPAPER_PENDING.store(true, Ordering::SeqCst);
             assert_ne!(SetTimer(Some(hwnd), WALLPAPER_TIMER, 120, None), 0);
+            assert_ne!(SetTimer(Some(hwnd), WALLPAPER_SETTLE_TIMER, 350, None), 0);
             configure_wallpaper_hooks(hwnd, false, &mut hooks);
             assert!(hooks.is_empty());
+            assert!(!WALLPAPER_HOOKS_READY.load(Ordering::SeqCst));
             assert!(!WALLPAPER_TIMER_ARMED.load(Ordering::SeqCst));
+            assert!(!WALLPAPER_SETTLE_ARMED.load(Ordering::SeqCst));
             assert!(!WALLPAPER_PENDING.load(Ordering::SeqCst));
             assert!(KillTimer(Some(hwnd), WALLPAPER_TIMER).is_err());
+            assert!(KillTimer(Some(hwnd), WALLPAPER_SETTLE_TIMER).is_err());
             // Already queued DIRTY/TIMER cannot re-arm while demand is false.
             wnd_proc(hwnd, WALLPAPER_DIRTY, WPARAM(0), LPARAM(0));
             wnd_proc(hwnd, WM_TIMER, WPARAM(WALLPAPER_TIMER), LPARAM(0));
+            wnd_proc(hwnd, WM_TIMER, WPARAM(WALLPAPER_SETTLE_TIMER), LPARAM(0));
             assert!(!WALLPAPER_TIMER_ARMED.load(Ordering::SeqCst));
+            assert!(!WALLPAPER_SETTLE_ARMED.load(Ordering::SeqCst));
             DestroyWindow(hwnd).unwrap();
+        }
+    }
+
+    #[test]
+    fn wallpaper_event_burst_has_one_prompt_sample_and_one_bounded_settle_sample() {
+        let _serial = WALLPAPER_TEST.lock();
+        unsafe {
+            let hwnd = CreateWindowExW(Default::default(), w!("STATIC"), w!("wallpaper-settle-test"), WS_POPUP, 0, 0, 1, 1, None, None, None, None).unwrap();
+            WALLPAPER_DEMAND.store(true, Ordering::SeqCst);
+            for _ in 0..1000 { schedule_wallpaper_visibility(hwnd); }
+            assert!(WALLPAPER_TIMER_ARMED.load(Ordering::SeqCst));
+            assert!(WALLPAPER_SETTLE_ARMED.load(Ordering::SeqCst));
+            wnd_proc(hwnd, WM_TIMER, WPARAM(WALLPAPER_TIMER), LPARAM(0));
+            assert!(!WALLPAPER_TIMER_ARMED.load(Ordering::SeqCst));
+            assert!(WALLPAPER_SETTLE_ARMED.load(Ordering::SeqCst));
+            assert!(KillTimer(Some(hwnd), WALLPAPER_TIMER).is_err());
+            wnd_proc(hwnd, WM_TIMER, WPARAM(WALLPAPER_SETTLE_TIMER), LPARAM(0));
+            assert!(!WALLPAPER_SETTLE_ARMED.load(Ordering::SeqCst));
+            assert!(KillTimer(Some(hwnd), WALLPAPER_SETTLE_TIMER).is_err());
+            for timer in [WALLPAPER_TIMER, WALLPAPER_SETTLE_TIMER] {
+                wnd_proc(hwnd, WM_TIMER, WPARAM(timer), LPARAM(0));
+            }
+            assert!(!WALLPAPER_TIMER_ARMED.load(Ordering::SeqCst));
+            assert!(!WALLPAPER_SETTLE_ARMED.load(Ordering::SeqCst));
+            WALLPAPER_DEMAND.store(false, Ordering::SeqCst);
+            cancel_wallpaper_visibility(hwnd);
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
+
+    #[test]
+    fn wallpaper_tracks_cloaking_desktop_switch_and_completed_moves_without_polling() {
+        for event in [EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_MOVESIZEEND] {
+            assert!(WALLPAPER_HOOK_RANGES.iter().any(|&(first, last)| (first..=last).contains(&event)));
+        }
+        assert!(wallpaper_visibility_candidate(EVENT_SYSTEM_DESKTOPSWITCH, HWND::default(), 0, 0));
+        for event in [EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_MOVESIZEEND] {
+            assert!(!wallpaper_visibility_candidate(event, HWND::default(), 0, 0));
         }
     }
 

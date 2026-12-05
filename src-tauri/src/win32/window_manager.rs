@@ -242,7 +242,7 @@ pub fn emit_to_docks<S: serde::Serialize + Clone>(app: &AppHandle, event: &str, 
 static EXTRA_BUILDING: Lazy<Mutex<Vec<String>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
 /// One extra dock per monitor other than the main dock's (same layout, same edge). Extra docks show the
-/// theme's flat surface (the live glass capture follows the main dock only) and do not auto-hide.
+/// theme's flat surface (the live glass capture follows the main dock only).
 fn sync_extra_docks(app: &AppHandle, settings: &crate::storage::settings::Settings, main: &tauri::Monitor, edge: DockEdge, dock_h: f64) {
     let others: Vec<tauri::Monitor> = if settings.dock_all_monitors {
         app.available_monitors().unwrap_or_default().into_iter().filter(|m| m.name() != main.name()).collect()
@@ -641,9 +641,9 @@ fn hwnd_rect(hwnd: isize) -> Option<RECT> {
 
 /// The dock's interactive rects in screen coordinates, and whether the dock asks to stay open
 /// (open flyout, menu, drag, focused text field — whole-window capture counts as a hold).
-fn dock_hit_state() -> (Vec<RECT>, bool) {
+fn dock_hit_state(label: &str) -> (Vec<RECT>, bool) {
     let map = HIT_REGIONS.lock();
-    let Some(entry) = map.get("dock") else { return (Vec::new(), false) };
+    let Some(entry) = map.get(label) else { return (Vec::new(), false) };
     let hold = entry.hold || entry.capture_all;
     let Some((origin, scale)) = client_mapping(entry.hwnd, entry.css_width) else { return (Vec::new(), hold) };
     (entry.rects.iter().map(|r| screen_rect(r, origin, scale)).collect(), hold)
@@ -1188,12 +1188,12 @@ fn follow_at_edge(cursor: POINT, monitor: RECT, edge: DockEdge, all_monitors: bo
 /// Read the cursor, the dock's rects and holds for one auto-hide step. The second value names
 /// another monitor whose docked edge the cursor touches: the dock moves there. The third says the
 /// cursor is near the dock or its edge (fast polling) rather than far away on the screen.
-fn sample_auto_hide(app: &AppHandle, dock_hwnd: HWND, edge: DockEdge) -> Option<(AutoHideSample, Option<String>, bool)> {
+fn sample_auto_hide(app: &AppHandle, label: &str, dock_hwnd: HWND, edge: DockEdge) -> Option<(AutoHideSample, Option<String>, bool)> {
     let mut cursor = POINT::default();
     unsafe { GetCursorPos(&mut cursor) }.ok()?;
     let monitor = monitor_rect_of(dock_hwnd)?;
     let window = hwnd_rect(dock_hwnd.0 as isize)?;
-    let (rects, held) = dock_hit_state();
+    let (rects, held) = dock_hit_state(label);
     let scale = super::os::dpi_for_window(dock_hwnd).max(96) as f64 / 96.0;
     let margin = (AUTO_HIDE_MARGIN * scale).round() as i32;
     let modal_open = ["settings", "picker", "setup"].iter().any(|l| app.get_webview_window(l).is_some());
@@ -1201,7 +1201,7 @@ fn sample_auto_hide(app: &AppHandle, dock_hwnd: HWND, edge: DockEdge) -> Option<
     let mut at_edge = at_reveal_edge(cursor, monitor, span, edge);
     let mut move_to = None;
     let all_monitors = app.state::<AppState>().settings.read().dock_all_monitors;
-    if !at_edge && !all_monitors {
+    if !at_edge && !all_monitors && label == "dock" {
         if let Some((other, name)) = monitor_at(cursor).filter(|(r, _)| *r != monitor) {
             if follow_at_edge(cursor, other, edge, all_monitors, held || modal_open || any_mouse_button_down()) {
                 at_edge = true;
@@ -1229,12 +1229,22 @@ fn move_dock_to(app: &AppHandle, monitor_name: String) {
     relayout_and_broadcast(app);
 }
 
-/// Tell the webviews whether to slide away. Global events: the JS `listen()` used by DataHub does
-/// not receive `emit_to` events. Only the dock applies `dock:autohide`; toasts keep showing.
+/// Global events carry a dock label because DataHub's JS `listen()` does not receive `emit_to`.
+fn emit_extra_auto_hidden(app: &AppHandle, label: &str, hidden: bool) {
+    let _ = app.emit("dock:autohide-extra", serde_json::json!({ "label": label, "hidden": hidden }));
+}
+
 fn emit_hidden(app: &AppHandle, fullscreen: bool, auto_hidden: bool) {
     let _ = app.emit("dock:autohide", auto_hidden);
     let _ = app.emit("dock:fullscreen", fullscreen);
     super::telemetry::set_dock_hidden(fullscreen || auto_hidden);
+}
+
+#[derive(Default)]
+struct ExtraDockState {
+    hwnd: isize,
+    fullscreen: bool,
+    auto: AutoHide,
 }
 
 fn show_overlays(dock: &WebviewWindow, toast: Option<&WebviewWindow>) {
@@ -1263,7 +1273,7 @@ pub fn start_fullscreen_watch(app: AppHandle) {
             let mut dwell = EdgeDwell::default();
             let mut peek = false;
             let mut peek_away: Option<Instant> = None;
-            let mut extra_hidden: HashMap<String, bool> = HashMap::new();
+            let mut extra_states: HashMap<String, ExtraDockState> = HashMap::new();
             let mut last_monitor_count = 0usize;
             loop {
                 let auto_on = app.state::<AppState>().settings.read().auto_hide_dock;
@@ -1303,7 +1313,8 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                         last_monitor = Some(key);
                     }
                 }
-                if last_broadcast.elapsed() >= Duration::from_secs(5) {
+                let rebroadcast = last_broadcast.elapsed() >= Duration::from_secs(5);
+                if rebroadcast {
                     // Periodic re-broadcast so a reloaded webview resyncs its slide state.
                     last_broadcast = Instant::now();
                     emit_hidden(&app, hidden, auto.is_hidden());
@@ -1315,21 +1326,56 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                     (s.hide_on_fullscreen, s.auto_hide_dock, DockEdge::parse(&s.position), s.fullscreen_dwell_reveal)
                 };
                 // The fullscreen rule keeps its own cadence even while auto-hide polls at 35 ms.
-                if foreground_changed || last_fullscreen_check.elapsed() >= FULLSCREEN_POLL {
+                let check_fullscreen = foreground_changed || last_fullscreen_check.elapsed() >= FULLSCREEN_POLL;
+                if check_fullscreen {
                     last_fullscreen_check = Instant::now();
                     fullscreen = enabled && fullscreen_in_front(dock_hwnd);
-                    // Each extra dock hides only for a fullscreen app on its own monitor.
-                    for window in extra_docks(&app) {
+                }
+                let extra_windows = extra_docks(&app);
+                extra_states.retain(|label, _| extra_windows.iter().any(|window| window.label() == label.as_str()));
+                let mut extra_near = false;
+                for window in extra_windows {
+                    let label = window.label();
+                    let state = extra_states.entry(label.to_string()).or_default();
+                    let mut fresh = state.hwnd == 0;
+                    if check_fullscreen || fresh {
                         let Ok(raw) = window.hwnd() else { continue };
+                        fresh = state.hwnd != raw.0 as isize;
+                        if fresh {
+                            *state = ExtraDockState { hwnd: raw.0 as isize, ..Default::default() };
+                        }
                         let hide = enabled && fullscreen_in_front(HWND(raw.0));
-                        let was = extra_hidden.insert(window.label().to_string(), hide).unwrap_or(false);
-                        if hide && !was {
+                        if hide && !state.fullscreen {
+                            state.auto.settle();
                             hide_overlay(&window);
-                        } else if !hide && (was || foreground_changed) {
+                        } else if !hide && (state.fullscreen || foreground_changed) {
                             show_no_activate(&window);
                         }
+                        state.fullscreen = hide;
+                    }
+                    if !state.fullscreen {
+                        let sample = if auto_on {
+                            sample_auto_hide(&app, label, HWND(state.hwnd as *mut core::ffi::c_void), edge)
+                        } else {
+                            Some((AutoHideSample::default(), None, false))
+                        };
+                        if let Some((sample, _, near)) = sample {
+                            match state.auto.step(auto_on, sample, Instant::now()) {
+                                Some(AutoHideEffect::StartHide) => emit_extra_auto_hidden(&app, label, true),
+                                Some(AutoHideEffect::Reveal) => {
+                                    show_no_activate(&window);
+                                    emit_extra_auto_hidden(&app, label, false);
+                                }
+                                _ => {}
+                            }
+                            extra_near |= near || matches!(state.auto.phase, AutoHidePhase::Leaving(_));
+                        }
+                    }
+                    if fresh || rebroadcast {
+                        emit_extra_auto_hidden(&app, label, state.auto.is_hidden());
                     }
                 }
+                auto_poll = if extra_near { AUTO_HIDE_POLL } else { AUTO_HIDE_IDLE_POLL };
                 // Edge hover never reveals the dock over a fullscreen app (aim flicks); only the opt-in
                 // long dwell peeks it, until the cursor leaves the dock again.
                 let mut cursor = POINT::default();
@@ -1350,7 +1396,7 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                             auto = AutoHide::default();
                         }
                     } else {
-                        let (rects, held) = dock_hit_state();
+                        let (rects, held) = dock_hit_state("dock");
                         let away = !held
                             && !at_edge
                             && if rects.is_empty() {
@@ -1373,10 +1419,10 @@ pub fn start_fullscreen_watch(app: AppHandle) {
                 if hide_now == hidden {
                     if !hidden {
                         // Auto-hide only runs while no fullscreen app already has the dock hidden.
-                        let sample = if auto_on { sample_auto_hide(&app, dock_hwnd, edge) } else { Some((AutoHideSample::default(), None, true)) };
+                        let sample = if auto_on { sample_auto_hide(&app, "dock", dock_hwnd, edge) } else { Some((AutoHideSample::default(), None, true)) };
                         let sample = sample.map(|(s, move_to, near)| {
                             // Mid-slide the state machine needs its fine steps; otherwise poll by distance.
-                            auto_poll = if near || matches!(auto.phase, AutoHidePhase::Leaving(_)) { AUTO_HIDE_POLL } else { AUTO_HIDE_IDLE_POLL };
+                            auto_poll = if extra_near || near || matches!(auto.phase, AutoHidePhase::Leaving(_)) { AUTO_HIDE_POLL } else { AUTO_HIDE_IDLE_POLL };
                             if let Some(name) = move_to {
                                 // Second screen: the dock follows the cursor to the edge it touches.
                                 move_dock_to(&app, name);
@@ -1870,6 +1916,55 @@ mod tests {
         b.settle();
         assert_eq!(b.step(true, away(), t0 + Duration::from_secs(5)), None);
         assert!(b.is_hidden());
+    }
+
+    #[test]
+    fn dock_holds_are_scoped_to_the_reporting_window() {
+        let entry = |hold| HitEntry {
+            hwnd: 0, rects: Vec::new(), capture_all: false, css_width: 1920.0, hold, interactive: None,
+        };
+        {
+            let mut map = HIT_REGIONS.lock();
+            map.insert("dock-autohide-test-1".into(), entry(true));
+            map.insert("dock-autohide-test-2".into(), entry(false));
+        }
+        let held = dock_hit_state("dock-autohide-test-1").1;
+        let free = dock_hit_state("dock-autohide-test-2").1;
+        {
+            let mut map = HIT_REGIONS.lock();
+            map.remove("dock-autohide-test-1");
+            map.remove("dock-autohide-test-2");
+        }
+        assert!(held);
+        assert!(!free);
+    }
+
+    #[test]
+    fn auto_hide_reveals_only_the_dock_on_the_cursors_monitor() {
+        let t0 = Instant::now();
+        let mut docks: HashMap<&str, ExtraDockState> = HashMap::new();
+        for label in ["dock", "dock-1"] {
+            let state = docks.entry(label).or_default();
+            state.auto.step(true, away(), t0);
+            assert_eq!(state.auto.step(true, away(), t0 + AUTO_HIDE_GRACE), Some(AutoHideEffect::StartHide));
+            state.auto.step(true, away(), t0 + AUTO_HIDE_GRACE + SLIDE_OUT);
+        }
+        let secondary = RECT { left: -2560, top: -360, right: 0, bottom: 1080 };
+        let cursor = pt(-1280, 1079);
+        for (label, monitor) in [("dock", MON), ("dock-1", secondary)] {
+            let sample = AutoHideSample {
+                at_edge: at_reveal_edge(cursor, monitor, dock_span_on(monitor, DockEdge::Bottom), DockEdge::Bottom),
+                ..away()
+            };
+            let effect = docks.get_mut(label).unwrap().auto.step(true, sample, t0 + Duration::from_secs(2));
+            assert_eq!(effect, if label == "dock-1" { Some(AutoHideEffect::Reveal) } else { None });
+        }
+        assert!(docks["dock"].auto.is_hidden());
+        assert!(!docks["dock-1"].auto.is_hidden());
+        let held = AutoHideSample { hold: true, ..away() };
+        assert_eq!(docks.get_mut("dock-1").unwrap().auto.step(true, held, t0 + Duration::from_secs(3)), None);
+        assert!(docks["dock"].auto.is_hidden());
+        assert_eq!(docks.get_mut("dock").unwrap().auto.step(false, away(), t0 + Duration::from_secs(4)), Some(AutoHideEffect::Reveal));
     }
 
     #[test]

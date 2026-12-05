@@ -1,7 +1,8 @@
-import type { WallpaperPreset, WallpaperSeason } from "../types/winglass";
+import type { WallpaperLighting, WallpaperPreset, WallpaperSeason } from "../types/winglass";
+import { createAsciiClip } from "./asciiClips";
+import { wallpaperStyle } from "./wallpaperStyles";
 
-// Scenery is painted once, not once per frame. Every animated frame is one full-screen
-// triangle, three cached textures and a handful of uniforms. No image/network assets.
+// The lake retains its painter; video scenes upload only newly decoded frames.
 const SCENE_ASPECT = 16 / 9;
 export type LandscapeQuality = "preview" | "desktop";
 type Size = { width: number; height: number };
@@ -9,17 +10,17 @@ type SourceView = Size & { x: number; y: number };
 
 /** Fit without stretching. Desktop dimensions are physical pixels, previews may use DPR. */
 export function landscapeBufferSize(width: number, height: number, pixelRatio = 1,
-  quality: LandscapeQuality = "preview", limits: Size = { width: 3840, height: 3840 }): Size | null {
+  quality: LandscapeQuality = "preview", limits: Size = { width: 3840, height: 3840 }, artwork = false): Size | null {
   if (![width, height].every((n) => Number.isFinite(n) && n > 0) ||
     ![limits.width, limits.height].every((n) => Number.isFinite(n) && n >= 1)) return null;
   const desktop = quality === "desktop";
   const portrait = height > width;
-  const maxWidth = Math.min(desktop ? (portrait ? 2160 : 3840) : 1600, Math.floor(limits.width));
-  const maxHeight = Math.min(desktop ? (portrait ? 3840 : 2160) : 900, Math.floor(limits.height));
+  const maxWidth = Math.min(desktop ? (portrait ? (artwork ? 1080 : 2160) : (artwork ? 1920 : 3840)) : 1600, Math.floor(limits.width));
+  const maxHeight = Math.min(desktop ? (portrait ? (artwork ? 1920 : 3840) : (artwork ? 1080 : 2160)) : 900, Math.floor(limits.height));
   // Fit dimensions first, so even enormous finite inputs cannot overflow width * height.
   const scale = Math.min(finite(pixelRatio, 1, 0.5, 2), maxWidth / width, maxHeight / height);
   const w = width * scale, h = height * scale;
-  const budgetScale = Math.min(1, Math.sqrt((desktop ? 8_294_400 : 1_440_000) / (w * h)));
+  const budgetScale = Math.min(1, Math.sqrt((desktop ? (artwork ? 2_073_600 : 8_294_400) : 1_440_000) / (w * h)));
   return {
     width: Math.max(1, Math.min(maxWidth, Math.round(w * budgetScale))),
     height: Math.max(1, Math.min(maxHeight, Math.round(h * budgetScale))),
@@ -27,14 +28,14 @@ export function landscapeBufferSize(width: number, height: number, pixelRatio = 
 }
 
 /** The same 16:9 world crop as the shader, rasterized only where the display samples it. */
-export function landscapeSourceView(width: number, height: number): SourceView | null {
+export function landscapeSourceView(width: number, height: number, artwork = false): SourceView | null {
   if (![width, height].every((n) => Number.isFinite(n) && n > 0)) return null;
   const aspect = width / height;
   if (!Number.isFinite(aspect) || aspect <= 0) return null;
-  // Retain the original minimum crop so both ropes and the trunk fit narrow previews.
-  const cropWidth = Math.max(0.36, Math.min(aspect / SCENE_ASPECT, 1));
+  // The lake's right-biased crop keeps its swing and trunk; artworks frame the central subject.
+  const cropWidth = Math.max(artwork ? 0 : 0.36, Math.min(aspect / SCENE_ASPECT, 1));
   const cropHeight = Math.min(SCENE_ASPECT / aspect, 1);
-  const centerX = 0.84 + (0.5 - 0.84) * cropWidth;
+  const centerX = artwork ? 0.5 : 0.84 + (0.5 - 0.84) * cropWidth;
   return { x: centerX - cropWidth / 2, y: (1 - cropHeight) / 2, width: cropWidth, height: cropHeight };
 }
 const GLYPHS = " .,:;i!+*?%$#@/\\|_-=o^v~";
@@ -111,11 +112,37 @@ function surface(width: number, height: number) {
   return { canvas, context };
 }
 
+function nightLighting(season: WallpaperSeason, lighting: WallpaperLighting) {
+  return lighting === "night" || (lighting === "original" && season === "night");
+}
+
+function sceneryPalette(season: WallpaperSeason, lighting: WallpaperLighting): Palette {
+  const seasonal = PALETTES[season === "night" && lighting !== "original" && lighting !== "night" ? "summer" : season];
+  if (!nightLighting(season, lighting) || season === "night") return seasonal;
+  // Night changes the sky/light source, without erasing autumn foliage or winter snow.
+  const night = PALETTES.night;
+  const moonlit = (color: string, tint: string) => {
+    const mixed = [1, 3, 5].map((offset) => Math.round(
+      parseInt(color.slice(offset, offset + 2), 16) * 0.30 + parseInt(tint.slice(offset, offset + 2), 16) * 0.70,
+    ).toString(16).padStart(2, "0"));
+    return `#${mixed.join("")}`;
+  };
+  return {
+    ...night,
+    ground: moonlit(seasonal.ground, night.ground), grass: moonlit(seasonal.grass, night.grass),
+    grassLight: moonlit(seasonal.grassLight, night.grassLight),
+    leafDark: moonlit(seasonal.leafDark, night.leafDark), leaf: moonlit(seasonal.leaf, night.leaf),
+    leafLight: moonlit(seasonal.leafLight, night.leafLight), leafGold: moonlit(seasonal.leafGold, night.leafGold),
+    flowers: seasonal.flowers.map((color) => moonlit(color, night.sun)), particle: seasonal.particle,
+  };
+}
+
 // Rasterize only the visible world crop, avoiding oversized textures on portrait displays.
-function paintScenery(season: WallpaperSeason, width: number, height: number, view: SourceView) {
+function paintScenery(season: WallpaperSeason, lighting: WallpaperLighting, width: number, height: number, view: SourceView) {
   const { canvas, context: c } = surface(width, height);
   const { canvas: mask, context: m } = surface(width, height);
-  const p = PALETTES[season];
+  const p = sceneryPalette(season, lighting);
+  const isNight = nightLighting(season, lighting);
   const rnd = randomSource(82671);
   for (const context of [c, m]) {
     context.scale(width / view.width, height / view.height);
@@ -134,12 +161,12 @@ function paintScenery(season: WallpaperSeason, width: number, height: number, vi
   const sky = c.createLinearGradient(0, 0, 0, 0.59);
   sky.addColorStop(0, p.sky); sky.addColorStop(1, p.horizon);
   c.fillStyle = sky; c.fillRect(0, 0, 1, 1);
-  const sunX = season === "night" ? 0.40 : 0.36;
+  const sunX = isNight ? 0.40 : 0.36;
   const light = c.createRadialGradient(sunX, 0.29, 0.003, sunX, 0.29, 0.43);
   light.addColorStop(0, p.sun); light.addColorStop(0.12, p.horizon + "c0");
   light.addColorStop(1, p.horizon + "00");
   c.fillStyle = light; c.fillRect(0, 0, 1, 0.6);
-  if (season === "night") {
+  if (isNight) {
     ellipse(sunX, 0.279, 0.020, 0.0355, p.sun);
     ellipse(sunX + 0.008, 0.273, 0.019, 0.034, p.sky);
     for (let i = 0; i < 150; i++) {
@@ -325,7 +352,7 @@ function paintScenery(season: WallpaperSeason, width: number, height: number, vi
   // Subtle atmosphere between the open arch and the distant shore.
   c.globalCompositeOperation = "screen";
   for (let i = 0; i < 5; i++) {
-    c.globalAlpha = season === "night" ? 0.022 : 0.042;
+    c.globalAlpha = isNight ? 0.022 : 0.042;
     c.fillStyle = p.sun;
     c.beginPath(); c.moveTo(0.29 + i * 0.028, 0.08); c.lineTo(0.34 + i * 0.065, 0.51);
     c.lineTo(0.38 + i * 0.065, 0.51); c.closePath(); c.fill();
@@ -334,7 +361,9 @@ function paintScenery(season: WallpaperSeason, width: number, height: number, vi
   return { canvas, mask };
 }
 
+let cachedAtlas: HTMLCanvasElement | null = null;
 function glyphAtlas() {
+  if (cachedAtlas) return cachedAtlas;
   const { canvas, context: c } = surface(ATLAS_CELL_W * GLYPHS.length, ATLAS_CELL_H * 2);
   c.font = '600 33px "Cascadia Mono", Consolas, "Courier New", monospace';
   c.textAlign = "center"; c.textBaseline = "middle"; c.fillStyle = "white";
@@ -344,6 +373,7 @@ function glyphAtlas() {
     c.save(); c.filter = "blur(2px)";
     c.fillText(GLYPHS[i], x, ATLAS_CELL_H * 1.5 + 1); c.restore();
   }
+  cachedAtlas = canvas;
   return canvas;
 }
 
@@ -364,6 +394,17 @@ uniform vec2 uGrid;
 uniform vec4 uSettings;
 uniform vec3 uParticle;
 uniform int uSeason;
+uniform int uNight;
+uniform int uArtwork;
+uniform int uLighting;
+uniform float uBrightness;
+uniform vec3 uTone0;
+uniform vec3 uTone1;
+uniform vec3 uTone2;
+uniform vec3 uTone3;
+uniform vec3 uTone4;
+uniform vec3 uAccent;
+uniform vec3 uSecondary;
 out vec4 outColor;
 float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1,311.7))) * 43758.5453); }
 float segment(vec2 p, vec2 a, vec2 b) {
@@ -372,25 +413,75 @@ float segment(vec2 p, vec2 a, vec2 b) {
 }
 vec2 world(vec2 p) { return uSourceView.xy+p*uSourceView.zw; }
 vec2 sourceUV(vec2 p) { return (p-uSourceView.xy)/uSourceView.zw; }
+vec3 relight(vec3 color, vec2 p) {
+  if(uLighting==1) return pow(max(color,vec3(0.0)),vec3(0.86))*vec3(1.08,1.04,0.95);
+  if(uLighting==2) {
+    vec3 tint=mix(vec3(0.76,0.51,1.02),vec3(1.25,0.79,0.53),smoothstep(0.12,0.82,p.y));
+    return color*tint*0.92;
+  }
+  // Lakeside already has its original moonlit painted palette, including moon/stars.
+  return color;
+}
+vec3 artworkPalette(float tone) {
+  float v=clamp(tone,0.0,1.0);
+  if(v<0.22) return mix(uTone0,uTone1,v/0.22);
+  if(v<0.50) return mix(uTone1,uTone2,(v-0.22)/0.28);
+  if(v<0.78) return mix(uTone2,uTone3,(v-0.50)/0.28);
+  return mix(uTone3,uTone4,(v-0.78)/0.22);
+}
+vec3 renderArtwork(vec2 local,vec2 p) {
+  vec3 source=texture(uScene,p).rgb;
+  float luminance=dot(source,vec3(0.2126,0.7152,0.0722));
+  float tone=pow(clamp(luminance,0.0,1.0),uArtwork==3?0.62:(uArtwork==1?0.72:0.82));
+  // Glyph coverage follows the source, independent of colorway and exposure.
+  float glyph=floor(clamp(pow(tone,0.72),0.0,0.999)*14.0);
+  float ink=texture(uAtlas,vec2((glyph+local.x)/${GLYPHS.length.toFixed(1)},local.y*0.5)).a;
+  float halo=texture(uAtlas,vec2((glyph+local.x)/${GLYPHS.length.toFixed(1)},0.5+local.y*0.5)).a;
+  vec3 color=artworkPalette(0.30+0.70*tone);
+  float warm=smoothstep(0.025,0.28,source.r-source.b);
+  float cool=smoothstep(0.025,0.25,max(source.g,source.b)-source.r);
+  float chromatic=smoothstep(0.025,0.16,max(source.r,max(source.g,source.b))-min(source.r,min(source.g,source.b)));
+  if(uArtwork==1) {
+    color=mix(color,uAccent,smoothstep(0.28,0.80,tone)*0.32);
+    color=mix(color,uSecondary,(1.0-smoothstep(0.18,0.48,tone))*tone*0.45);
+  } else if(uArtwork==2) {
+    color=mix(color,mix(uAccent,uTone4,tone*0.65),warm*0.38);
+    color=mix(color,mix(uSecondary,uTone4,tone*0.50),cool*0.32);
+  } else if(uArtwork==3) {
+    float vermilion=smoothstep(0.04,0.28,source.r-max(source.g,source.b));
+    color=mix(color,mix(uSecondary,uTone4,tone*0.65),cool*0.22);
+    color=mix(color,uAccent*(0.55+0.45*tone),vermilion*0.90);
+  } else {
+    color=mix(color,mix(uAccent,uTone4,smoothstep(0.40,0.95,tone)),cool*chromatic*0.52);
+    color=mix(color,mix(uSecondary,uTone4,tone*0.50),warm*0.24);
+  }
+  vec3 base=uTone0*0.40+color*(0.035+tone*0.10);
+  vec3 outputColor=base+color*(ink*1.45+halo*uSettings.w*0.12);
+  return vec3(1.0)-exp(-max(outputColor,vec3(0.0))*1.40*uBrightness);
+}
 void main() {
   vec2 uv = vec2(gl_FragCoord.x, uResolution.y-gl_FragCoord.y)/uResolution;
   vec2 cell = floor(uv*uGrid);
   vec2 local = fract(uv*uGrid);
   vec2 p = world((cell+0.5)/uGrid);
-  vec2 cellSpan = world(vec2(1.0)/uGrid)-world(vec2(0.0));
-  vec2 material = texture(uMask,sourceUV(p)).rg;
-  float t = uSettings.x*uSettings.y;
   float glow = uSettings.w;
   float r = hash(cell);
+  if(uArtwork!=0) {
+    outColor=vec4(clamp(renderArtwork(local,p),0.0,1.0),1.0);
+    return;
+  }
+  vec2 cellSpan = world(vec2(1.0)/uGrid)-world(vec2(0.0));
+  vec2 material = texture(uMask,sourceUV(p)).rg;
+  float t = uSettings.x;
   vec2 sampleP = p;
   sampleP.x += material.r*(sin(p.y*146.0+t*0.9)*0.0017 + sin(p.y*319.0-t*0.55)*0.0008);
   sampleP += material.g*vec2(sin(t*0.55+p.y*24.0),cos(t*0.32+p.x*31.0))*0.0006;
   vec3 color = texture(uScene,sourceUV(sampleP)).rgb;
   float mistLine=0.515+sin(p.x*11.0+t*0.13)*0.004;
   float lakeMist=exp(-pow((p.y-mistLine)/0.014,2.0))*material.r;
-  color=mix(color,uSeason==4?vec3(0.30,0.52,0.60):vec3(0.62,0.80,0.72),lakeMist*0.25);
+  color=mix(color,uNight==1?vec3(0.30,0.52,0.60):vec3(0.62,0.80,0.72),lakeMist*0.25);
   float wave = sin(p.y*390.0+t*0.9+sin(p.x*26.0+t*0.25)*2.0);
-  float shinePath = exp(-pow((p.x-(uSeason==4?0.4:0.36))/(0.045+max(p.y-0.49,0.0)*0.42),2.0));
+  float shinePath = exp(-pow((p.x-(uNight==1?0.4:0.36))/(0.045+max(p.y-0.49,0.0)*0.42),2.0));
   float ripple = pow(max(wave,0.0),16.0)*material.r;
   color += vec3(0.32,0.63,0.55)*ripple*(0.10+shinePath*0.38);
   float sparkle = pow(max(sin(t*1.2+r*70.0),0.0),20.0)*step(0.91,r)*material.r;
@@ -420,13 +511,14 @@ void main() {
   vec2 tile=floor(field);
   vec2 point=vec2(hash(tile+7.3),hash(tile+43.2));
   float particleDistance=length((fract(field)-point)*vec2(1.0,0.8));
-  float probability=winter?0.20:(uSeason==4?0.09:0.035);
+  float probability=winter?0.20:(uNight==1?0.09:0.035);
   float present=step(1.0-probability,hash(tile+15.0));
   float blink=winter?0.85:(0.35+0.65*pow(0.5+0.5*sin(t*0.8+hash(tile)*30.0),2.0));
   float particle=present*(1.0-smoothstep(0.055,0.17,particleDistance))*blink;
   particle*=smoothstep(0.12,0.27,p.y)*(1.0-smoothstep(0.91,1.0,p.y));
   color+=uParticle*particle*(0.65+glow*0.9);
 
+  color=relight(color,p);
   float luminance=dot(color,vec3(0.2126,0.7152,0.0722));
   float glyph=floor(4.0+clamp(pow(luminance,0.72)*0.9+r*0.13,0.0,0.999)*10.0);
   if(material.r>0.5 && swing<0.15) {
@@ -441,14 +533,14 @@ void main() {
   // The silhouette comes from real font glyphs; a very faint coloured substrate avoids
   // muddy cell-sized blocks without turning the scene into an image with a text overlay.
   color=pow(max(color,vec3(0.0)),vec3(0.88));
-  vec3 background=texture(uScene,sourceUV(p)).rgb*0.23;
+  vec3 background=relight(texture(uScene,sourceUV(p)).rgb,p)*0.23;
   vec3 outputColor=background+color*(ink*1.20+halo*(0.22+glow*0.48));
   outputColor+=uParticle*particle*halo*glow*0.32;
   vec2 vignette=(uv-0.5)*vec2(1.0,0.8);
   outputColor*=1.0-dot(vignette,vignette)*0.31;
   // Soft highlight shoulder preserves the warm/cool seasonal hues instead of
   // clipping pale mist and illuminated glyphs to the same flat white.
-  outputColor=vec3(1.0)-exp(-outputColor*1.55);
+  outputColor=vec3(1.0)-exp(-outputColor*1.55*uBrightness);
   outColor=vec4(clamp(outputColor,0.0,1.0),1.0);
 }`;
 
@@ -457,6 +549,9 @@ function finite(value: number, fallback: number, min: number, max: number) {
 }
 
 export interface LandscapeRenderer {
+  readonly ready: Promise<void>;
+  readonly frameRate?: number;
+  setPlaying(playing: boolean): void;
   resize(width: number, height: number, pixelRatio?: number): boolean;
   setQuality(quality: LandscapeQuality): void;
   setPreset(preset: WallpaperPreset): void;
@@ -464,7 +559,7 @@ export interface LandscapeRenderer {
   dispose(): void;
 }
 
-/** All allocations belong to the returned renderer and are released on disposal. */
+/** GPU allocations belong to this renderer; the small font atlas is shared on the CPU. */
 export function createLandscapeRenderer(canvas: HTMLCanvasElement, initial: WallpaperPreset,
   options: { quality?: LandscapeQuality } = {}): LandscapeRenderer {
   const gl = canvas.getContext("webgl2", {
@@ -472,6 +567,9 @@ export function createLandscapeRenderer(canvas: HTMLCanvasElement, initial: Wall
     preserveDrawingBuffer: true, powerPreference: "low-power",
   });
   if (!gl) throw new Error("WebGL2 is unavailable");
+  const scene = initial.scene ?? "lakeside";
+  const artwork = scene === "lakeside" ? null : scene;
+  let clip: ReturnType<typeof createAsciiClip> | null = null;
   const shaders: WebGLShader[] = [];
   const textures: WebGLTexture[] = [];
   let program: WebGLProgram | null = null;
@@ -480,14 +578,14 @@ export function createLandscapeRenderer(canvas: HTMLCanvasElement, initial: Wall
   const dispose = () => {
     if (disposed) return;
     disposed = true;
+    clip?.dispose();
     textures.forEach((texture) => gl.deleteTexture(texture));
     shaders.forEach((shader) => gl.deleteShader(shader));
     if (program) gl.deleteProgram(program);
     if (vao) gl.deleteVertexArray(vao);
   };
   try {
-    // Query once per context, never per frame/resize. The source and mask fit the
-    // drawing buffer, so texture limits constrain it as well as framebuffer limits.
+    // Query once per context, never per frame/resize.
     const viewport = gl.getParameter(gl.MAX_VIEWPORT_DIMS) as Int32Array;
     const textureLimit = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
     const renderbufferLimit = gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) as number;
@@ -519,14 +617,21 @@ export function createLandscapeRenderer(canvas: HTMLCanvasElement, initial: Wall
     const settingsLocation = location("uSettings");
     const seasonLocation = location("uSeason");
     const particleLocation = location("uParticle");
+    const lightingLocation = location("uLighting");
+    const brightnessLocation = location("uBrightness");
+    const nightLocation = location("uNight");
+    const toneLocations = [0, 1, 2, 3, 4].map((index) => location(`uTone${index}`));
+    const accentLocation = location("uAccent"), secondaryLocation = location("uSecondary");
+    gl.uniform1i(location("uArtwork"), artwork ? ["arcane", "long-night", "torii", "samurai"].indexOf(artwork) + 1 : 0);
     for (const [unit, uniform] of ["uScene", "uMask", "uAtlas"].entries()) {
       const texture = gl.createTexture();
       if (!texture) throw new Error("Cannot allocate wallpaper texture");
       textures.push(texture); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, texture);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      const filter = gl.LINEAR;
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
       gl.uniform1i(location(uniform), unit);
     }
     const upload = (unit: number, source: HTMLCanvasElement) => {
@@ -534,44 +639,73 @@ export function createLandscapeRenderer(canvas: HTMLCanvasElement, initial: Wall
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
     };
-    const atlas = glyphAtlas();
-    try { upload(2, atlas); } finally { atlas.width = atlas.height = 1; }
+    upload(2, glyphAtlas());
+    if (artwork) {
+      clip = createAsciiClip(artwork);
+      gl.activeTexture(gl.TEXTURE0 + 1); gl.bindTexture(gl.TEXTURE_2D, textures[1]);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+    }
+    let uploadedTime = -1;
     let preset = initial;
-    let paintedSeason: WallpaperSeason | null = null;
+    let paintedKey: string | null = null;
     let sourceWidth = 0, sourceHeight = 0;
+    let previousSeconds: number | null = null;
+    let playbackSeconds = 0;
     const refreshScenery = () => {
-      if (paintedSeason === preset.season && sourceWidth === canvas.width && sourceHeight === canvas.height) return;
-      const view = landscapeSourceView(canvas.width, canvas.height);
+      const view = landscapeSourceView(canvas.width, canvas.height, artwork !== null);
       if (!view) throw new Error("Wallpaper drawing buffer is empty");
-      const scenery = paintScenery(preset.season, canvas.width, canvas.height, view);
+      if (artwork) {
+        gl.useProgram(program);
+        gl.uniform4f(sourceViewLocation, view.x, view.y, view.width, view.height);
+        paintedKey = artwork;
+        return;
+      }
+      const width = canvas.width, height = canvas.height;
+      const key = `${preset.season}/${nightLighting(preset.season, preset.lighting)}`;
+      if (paintedKey === key && sourceWidth === width && sourceHeight === height) return;
+      const scenery = paintScenery(preset.season, preset.lighting, width, height, view);
       try {
         upload(0, scenery.canvas); upload(1, scenery.mask);
       } finally {
-        // Only the GPU retains these cached pixels, including after upload failures.
         scenery.canvas.width = scenery.canvas.height = scenery.mask.width = scenery.mask.height = 1;
       }
       gl.useProgram(program);
       gl.uniform4f(sourceViewLocation, view.x, view.y, view.width, view.height);
-      sourceWidth = canvas.width; sourceHeight = canvas.height;
-      paintedSeason = preset.season;
+      sourceWidth = width; sourceHeight = height;
+      paintedKey = key;
     };
     const setPreset = (next: WallpaperPreset) => {
       if (disposed) return;
       const season = Object.prototype.hasOwnProperty.call(PALETTES, next.season) ? next.season : "summer";
-      preset = { ...next, season, speed: finite(next.speed, 0.65, 0.25, 1.5), density: finite(next.density, 1, 0.75, 1.5), glow: finite(next.glow, 0.5, 0, 1) };
-      // Initial painting waits for the real resize, rather than first allocating a
-      // throwaway 1600x900 scene. Speed, density and glow never rebuild the textures.
-      if (paintedSeason !== null) refreshScenery();
+      const lighting = ["original", "day", "dusk", "night"].includes(next.lighting) ? next.lighting : "original";
+      preset = { ...next, scene, season, lighting, brightness: finite(next.brightness, 1, 0.5, 1.5),
+        speed: finite(next.speed, 0.65, 0.25, 1.5), density: finite(next.density, 1, 0.75, 1.5), glow: finite(next.glow, 0.5, 0, 1) };
+      clip?.setSpeed(preset.speed);
+      if (artwork) {
+        const style = wallpaperStyle(preset);
+        if (style) {
+          const rgb = (hex: string) => [1, 3, 5].map((offset) => parseInt(hex.slice(offset, offset + 2), 16) / 255);
+          gl.useProgram(program);
+          style.tones.forEach((tone, index) => gl.uniform3fv(toneLocations[index], rgb(tone)));
+          gl.uniform3fv(accentLocation, rgb(style.accent));
+          gl.uniform3fv(secondaryLocation, rgb(style.secondary));
+        }
+      }
+      // Initial painting waits for the real resize. Sliders and variants only set uniforms.
+      if (paintedKey !== null) refreshScenery();
     };
     setPreset(initial);
     gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST);
     let firstDraw = true;
     return {
+      ready: clip?.ready ?? Promise.resolve(),
+      get frameRate() { return artwork ? 30 : undefined; },
+      setPlaying(playing) { clip?.setPlaying(playing); },
       setPreset,
       setQuality(next) { quality = next === "desktop" ? "desktop" : "preview"; },
       resize(width, height, pixelRatio = 1) {
         if (disposed) return false;
-        const size = landscapeBufferSize(width, height, pixelRatio, quality, limits);
+        const size = landscapeBufferSize(width, height, pixelRatio, quality, limits, artwork !== null);
         if (!size) return false;
         const changed = canvas.width !== size.width || canvas.height !== size.height;
         if (changed) { canvas.width = size.width; canvas.height = size.height; }
@@ -580,16 +714,35 @@ export function createLandscapeRenderer(canvas: HTMLCanvasElement, initial: Wall
       },
       draw(seconds) {
         if (disposed || gl.isContextLost()) throw new Error("Wallpaper context is lost");
-        if (paintedSeason === null) refreshScenery();
+        if (paintedKey === null) refreshScenery();
+        if (clip) {
+          clip.check();
+          const video = clip.video;
+          if (video.readyState < 2) return;
+          if (uploadedTime !== video.currentTime) {
+            gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, textures[0]);
+            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+            if (uploadedTime < 0) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+            else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, video);
+            uploadedTime = video.currentTime;
+          }
+        }
+        const now = Number.isFinite(seconds) ? Math.max(0, seconds) : 0;
+        // Accumulate deltas, not absolute time * speed: slider changes cannot seek.
+        playbackSeconds += Math.max(0, previousSeconds === null ? now : now - previousSeconds) * preset.speed;
+        previousSeconds = now;
         gl.useProgram(program); gl.bindVertexArray(vao);
         gl.viewport(0, 0, canvas.width, canvas.height);
         gl.uniform2f(resolutionLocation, canvas.width, canvas.height);
         const columns = Math.max(64, Math.min(quality === "desktop" ? 1536 : 380, Math.round(canvas.width / 5.1 * preset.density)));
         const rows = Math.max(32, Math.round(columns * canvas.height / canvas.width * 0.60));
         gl.uniform2f(gridLocation, columns, rows);
-        gl.uniform4f(settingsLocation, Number.isFinite(seconds) ? seconds : 0, preset.speed, preset.density, preset.glow);
+        gl.uniform4f(settingsLocation, playbackSeconds, 1, preset.density, preset.glow);
         gl.uniform1i(seasonLocation, ["spring", "summer", "autumn", "winter", "night"].indexOf(preset.season));
         gl.uniform3fv(particleLocation, PALETTES[preset.season].particle);
+        gl.uniform1i(nightLocation, nightLighting(preset.season, preset.lighting) ? 1 : 0);
+        gl.uniform1i(lightingLocation, ["original", "day", "dusk", "night"].indexOf(preset.lighting));
+        gl.uniform1f(brightnessLocation, preset.brightness);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         if (firstDraw) {
           const error = gl.getError();

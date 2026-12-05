@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import { createLandscapeRenderer, type LandscapeRenderer } from "../lib/asciiLandscape";
-import type { WallpaperPreset } from "../types/winglass";
+import type { WallpaperPreset, WallpaperScene } from "../types/winglass";
 
 export interface AsciiLandscapeProps {
   preset: WallpaperPreset;
@@ -18,12 +18,13 @@ export interface AsciiLandscapeProps {
 
 type Controls = { sync: (repaint?: boolean) => void; resize: () => void };
 
-/** One cached seasonal scene, one GPU draw per timed frame, no React animation state. */
+/** One cached scene, one GPU draw per timed frame, no React animation state. */
 export function AsciiLandscape({ preset, fps = 24, paused = false, className, onError, onReady, physicalSize, readinessKey, still = false }: AsciiLandscapeProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const controlsRef = useRef<Controls | null>(null);
   // Survive StrictMode's effect teardown/replay as well as context restoration.
-  const readinessRef = useRef<{ ready: boolean; key: number | undefined }>({ ready: false, key: undefined });
+  const readinessRef = useRef<{ ready: boolean; key: number | undefined; scene?: WallpaperScene }>({ ready: false, key: undefined });
+  const scene = preset.scene ?? "lakeside";
   // Callback identity (and unrelated settings changes) must not recreate a GL context.
   const current = useRef({ preset, fps, paused, still, onError, onReady, physicalSize, readinessKey });
   current.current = { preset, fps, paused, still, onError, onReady, physicalSize, readinessKey };
@@ -32,6 +33,7 @@ export function AsciiLandscape({ preset, fps = 24, paused = false, className, on
     const canvas = canvasRef.current;
     if (!canvas) return;
     let renderer: LandscapeRenderer | null = null;
+    let rendererReady = false;
     let disposed = false;
     let failed = false;
     let appliedDesktop: boolean | undefined;
@@ -43,7 +45,7 @@ export function AsciiLandscape({ preset, fps = 24, paused = false, className, on
     let appliedPreset = "";
     const presetKey = () => {
       const p = current.current.preset;
-      return `${p.season}/${p.speed}/${p.density}/${p.glow}`;
+      return `${p.scene}/${p.variant}/${p.season}/${p.lighting}/${p.brightness}/${p.speed}/${p.density}/${p.glow}`;
     };
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
@@ -51,16 +53,19 @@ export function AsciiLandscape({ preset, fps = 24, paused = false, className, on
       if (timer !== null) clearTimeout(timer);
       timer = null;
       previousTime = null;
+      renderer?.setPlaying(false);
     };
-    const canAnimate = () => !disposed && !failed && renderer !== null &&
+    const isCurrentScene = () => !disposed && (current.current.preset.scene ?? "lakeside") === scene;
+    const canAnimate = () => isCurrentScene() && !failed && rendererReady && renderer !== null &&
       !current.current.paused && !current.current.still && !document.hidden && !offscreen && !reducedMotion.matches;
     const reportError = () => {
       stop();
-      if (failed || disposed) return;
+      if (failed || !isCurrentScene()) return;
       failed = true;
       current.current.onError?.();
     };
-    const needsReady = () => !readinessRef.current.ready || !Object.is(readinessRef.current.key, current.current.readinessKey);
+    const needsReady = () => !readinessRef.current.ready || readinessRef.current.scene !== scene ||
+      !Object.is(readinessRef.current.key, current.current.readinessKey);
     const applySize = () => {
       if (!renderer) return false;
       const physical = current.current.physicalSize;
@@ -77,7 +82,7 @@ export function AsciiLandscape({ preset, fps = 24, paused = false, className, on
       return changed || qualityChanged;
     };
     const draw = () => {
-      if (!renderer || disposed || failed) return false;
+      if (!renderer || !rendererReady || !isCurrentScene() || failed) return false;
       try {
         // A timer may run before the layout effect for new props. Never acknowledge
         // a new key using an old buffer/layout, nor rely on visibility to bootstrap.
@@ -94,17 +99,21 @@ export function AsciiLandscape({ preset, fps = 24, paused = false, className, on
         return false;
       }
       if (needsReady()) {
-        readinessRef.current = { ready: true, key: current.current.readinessKey };
+        readinessRef.current = { ready: true, key: current.current.readinessKey, scene };
         current.current.onReady?.();
       }
       return true;
     };
-    const interval = () => 1000 / Math.max(1, Math.min(30, Number.isFinite(current.current.fps) ? current.current.fps : 24));
+    const interval = () => {
+      const requested = Number.isFinite(current.current.fps) ? current.current.fps : 24;
+      const sourceRate = renderer?.frameRate;
+      return 1000 / Math.max(1, Math.min(30, requested, sourceRate ?? 30));
+    };
     const tick = () => {
       timer = null;
       if (!canAnimate()) { previousTime = null; return; }
       const now = performance.now();
-      if (previousTime !== null) animationSeconds += Math.min((now - previousTime) / 1000, 0.15);
+      if (previousTime !== null) animationSeconds += Math.min((now - previousTime) / 1000, Math.max(0.15, interval() / 1000 * 1.5));
       previousTime = now;
       if (!draw() || !canAnimate()) return;
       nextTime = Math.max(nextTime + interval(), performance.now() + 1);
@@ -113,32 +122,47 @@ export function AsciiLandscape({ preset, fps = 24, paused = false, className, on
     const schedule = () => {
       if (!canAnimate()) { stop(); return; }
       if (timer !== null) return;
+      renderer?.setPlaying(true);
       previousTime = performance.now();
       nextTime = previousTime + interval();
       timer = setTimeout(tick, interval());
     };
     const resize = () => {
-      if (!renderer || failed || disposed) return;
+      if (!renderer || failed || !isCurrentScene()) return;
       try {
         const changed = applySize();
         if (changed || needsReady()) draw();
       } catch { reportError(); }
     };
     const initialize = () => {
-      if (disposed) return;
+      if (!isCurrentScene()) return;
+      failed = false;
+      rendererReady = false;
       try {
         renderer = createLandscapeRenderer(canvas, current.current.preset, {
           quality: current.current.physicalSize === undefined ? "preview" : "desktop",
         });
         appliedPreset = presetKey();
-        failed = false;
         applySize();
-      } catch { reportError(); return; }
-      draw();
-      schedule();
+      } catch {
+        renderer?.dispose();
+        renderer = null;
+        reportError();
+        return;
+      }
+      const initialized = renderer;
+      void initialized.ready.then(() => {
+        if (!isCurrentScene() || renderer !== initialized || failed) return;
+        rendererReady = true;
+        readinessRef.current.ready = false;
+        draw();
+        schedule();
+      }).catch(() => {
+        if (isCurrentScene() && renderer === initialized) reportError();
+      });
     };
     const sync = (repaint = false) => {
-      if (disposed || failed || !renderer) return;
+      if (!isCurrentScene() || failed || !renderer) return;
       if (repaint && presetKey() !== appliedPreset) {
         try {
           renderer.setPreset(current.current.preset);
@@ -194,9 +218,9 @@ export function AsciiLandscape({ preset, fps = 24, paused = false, className, on
       renderer?.dispose();
       renderer = null;
     };
-  }, []);
+  }, [scene]);
 
-  useEffect(() => { controlsRef.current?.sync(true); }, [preset.season, preset.speed, preset.density, preset.glow]);
+  useEffect(() => { controlsRef.current?.sync(true); }, [preset.scene, preset.variant, preset.season, preset.lighting, preset.brightness, preset.speed, preset.density, preset.glow]);
   useEffect(() => { controlsRef.current?.resize(); }, [physicalSize?.width, physicalSize?.height, physicalSize !== undefined, readinessKey]);
   useEffect(() => { controlsRef.current?.sync(); }, [fps, paused, still]);
 

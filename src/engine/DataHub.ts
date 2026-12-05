@@ -1,6 +1,7 @@
 // Window-local reactive store fed by backend events, bridged onto the EventBus.
 
 import { useSyncExternalStore } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { bus } from "./EventBus";
 import { ipc, isExtraDock, subscribe } from "../lib/ipc";
 import { startTimeFormatted } from "../lib/format";
@@ -163,7 +164,7 @@ export function startHub(options: { calendarTicks?: boolean } = {}): () => void 
   );
   cleanups.push(subscribe("dock:layout", (dockLayout) => setHub({ dockLayout, position: dockLayout.position })));
   // `fullscreen` in the hub means "dock slid away": a fullscreen app, or auto-hide (dock window only).
-  const isDock = new URLSearchParams(window.location.search).get("window") === "dock" && !isExtraDock;
+  const isDock = new URLSearchParams(window.location.search).get("window") === "dock";
   let fullscreenApp = false;
   let autoHidden = false;
   const applyHidden = () => {
@@ -181,12 +182,23 @@ export function startHub(options: { calendarTicks?: boolean } = {}): () => void 
       applyHidden();
     }),
   );
-  cleanups.push(
-    subscribe("dock:autohide", (v) => {
-      autoHidden = v;
-      applyHidden();
-    }),
-  );
+  if (isDock && isExtraDock) {
+    const dockLabel = getCurrentWindow().label;
+    cleanups.push(
+      subscribe("dock:autohide-extra", ({ label, hidden }) => {
+        if (label !== dockLabel) return;
+        autoHidden = hidden;
+        applyHidden();
+      }),
+    );
+  } else if (isDock) {
+    cleanups.push(
+      subscribe("dock:autohide", (hidden) => {
+        autoHidden = hidden;
+        applyHidden();
+      }),
+    );
+  }
 
   if (options.calendarTicks) {
     const timer = window.setInterval(emitCalendarTick, 5000);

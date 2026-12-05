@@ -11,13 +11,14 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, GetWindowRgnBox, HDC, HMONITOR, MONITORINFOEXW, ScreenToClient};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, GetWindowRgnBox, HDC, HMONITOR, MONITORINFOEXW, SIMPLEREGION, ScreenToClient};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT,
     GetAncestor, GetClassNameW, GetClientRect, GetLayeredWindowAttributes, GetTopWindow, GetWindow,
     GetParent, GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM, IsIconic, IsWindow, IsWindowVisible,
     SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+    GetWindowThreadProcessId,
     SendMessageTimeoutW, SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     LWA_ALPHA, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -530,7 +531,9 @@ fn refresh_pause_main(app: &AppHandle, force_emit: bool) {
     let on_battery = battery_policy && unsafe { GetSystemPowerStatus(&mut power) }.is_ok() && power.ACLineStatus == 0;
     let global_pause = !surface.ready || should_pause(SESSION_LOCKED.load(Ordering::SeqCst), DISPLAY_OFF.load(Ordering::SeqCst), SUSPENDED.load(Ordering::SeqCst), on_battery, false);
     // Avoid even the bounded native walk while no display is permitted to animate.
-    let covered = if global_pause { vec![false; layout.displays.len()] } else { windows_cover(&surface) };
+    let covered = if global_pause || !super::sentinel::wallpaper_visibility_reliable() {
+        vec![false; layout.displays.len()]
+    } else { windows_cover(&surface, std::process::id()) };
     let paused = display_pauses(global_pause, &covered);
     let snapshot = {
         let mut current = SURFACE.lock();
@@ -583,9 +586,13 @@ fn uncovered_area(area: RECT) -> Vec<RECT> {
 /// Union ALL opaque top-level windows ABOVE the desktop host, not just the foreground. This
 /// covers snapped pairs, an app on a non-focused monitor, and a dialog over a maximized app.
 /// Enumeration is event-driven and bounded, and uncertain/layered windows do not claim coverage.
-fn opaque_bounds(window: HWND, surface: SurfaceId) -> Option<RECT> {
+fn opaque_bounds(window: HWND, surface: SurfaceId, own_process: u32) -> Option<RECT> {
     unsafe {
         if window.0 as isize == surface.hwnd || !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() { return None; }
+        let mut process = 0;
+        GetWindowThreadProcessId(window, Some(&mut process));
+        // Our WebViews have transparent content even when their layered alpha is 255.
+        if process == 0 || process == own_process { return None; }
         let mut class = [0u16; 128];
         let len = GetClassNameW(window, &mut class);
         let class = String::from_utf16_lossy(&class[..len.max(0) as usize]);
@@ -598,17 +605,33 @@ fn opaque_bounds(window: HWND, surface: SurfaceId) -> Option<RECT> {
             if GetLayeredWindowAttributes(window, None, Some(&mut alpha), Some(&mut flags)).is_err()
                 || alpha != 255 || flags != LWA_ALPHA { return None; }
         }
-        // A custom window region can contain holes even inside its rectangular DWM bounds. Be
-        // conservative and ignore explicit regions rather than doing expensive region geometry.
-        let mut region_box = RECT::default();
-        if GetWindowRgnBox(window, &mut region_box).0 != 0 { return None; }
         let mut cloaked = 0u32;
         if DwmGetWindowAttribute(window, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, std::mem::size_of_val(&cloaked) as u32).is_err()
             || cloaked != 0 { return None; }
         let mut rect = RECT::default();
         if DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &mut rect as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32).is_err()
-            && GetWindowRect(window, &mut rect).is_err() { return None; }
-        Some(rect)
+            || dimensions(rect).is_err() { return None; }
+        window_region_bounds(window, rect)
+    }
+}
+
+fn window_region_bounds(window: HWND, frame: RECT) -> Option<RECT> {
+    let mut region = RECT::default();
+    match unsafe { GetWindowRgnBox(window, &mut region) }.0 {
+        0 => Some(frame),
+        kind if kind == SIMPLEREGION.0 => {
+            // Chromium can give maximized windows a rectangular region, in window-local pixels.
+            let mut window_rect = RECT::default();
+            unsafe { GetWindowRect(window, &mut window_rect) }.ok()?;
+            let clipped = RECT {
+                left: frame.left.max(window_rect.left.checked_add(region.left)?),
+                top: frame.top.max(window_rect.top.checked_add(region.top)?),
+                right: frame.right.min(window_rect.left.checked_add(region.right)?),
+                bottom: frame.bottom.min(window_rect.top.checked_add(region.bottom)?),
+            };
+            dimensions(clipped).ok().map(|_| clipped)
+        }
+        _ => None,
     }
 }
 
@@ -628,7 +651,16 @@ fn coverage_by_display(layout: &Layout, windows: &[RECT]) -> Vec<bool> {
     }).collect()
 }
 
-fn windows_cover(surface: &Surface) -> Vec<bool> {
+fn desktop_icon_owner(window: HWND) -> bool {
+    unsafe {
+        if !IsWindowVisible(window).as_bool() || FindWindowExW(Some(window), None, w!("SHELLDLL_DefView"), None).is_err() { return false; }
+        let mut class = [0u16; 128];
+        let len = GetClassNameW(window, &mut class).max(0) as usize;
+        matches!(String::from_utf16_lossy(&class[..len]).as_str(), "Progman" | "WorkerW")
+    }
+}
+
+fn windows_cover(surface: &Surface, own_process: u32) -> Vec<bool> {
     let Some(layout) = surface.layout.as_ref() else { return Vec::new(); };
     let playing = || vec![false; layout.displays.len()];
     if surface.host == 0 || !unsafe { IsWindow(Some(hwnd(surface.host))) }.as_bool() { return playing(); }
@@ -641,7 +673,11 @@ fn windows_cover(surface: &Surface) -> Vec<bool> {
     for _ in 0..MAX_COVER_WINDOWS {
         let Some(window) = next else { return playing(); };
         if window == root { return coverage_by_display(layout, &covers); }
-        if let Some(rect) = opaque_bounds(window, surface.id) { covers.push(rect); }
+        // Show Desktop can raise the icon owner independently of a legacy wallpaper WorkerW.
+        if desktop_icon_owner(window) {
+            return coverage_by_display(layout, &covers);
+        }
+        if let Some(rect) = opaque_bounds(window, surface.id, own_process) { covers.push(rect); }
         next = unsafe { GetWindow(window, GW_HWNDNEXT) }.ok();
     }
     // An uncertain/truncated enumeration cannot establish coverage on any monitor.
@@ -840,6 +876,16 @@ fn attach(app: &AppHandle, window: &WebviewWindow) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
+    static COVERAGE_TEST: Mutex<()> = Mutex::new(());
+
+    struct PhysicalPixels(DPI_AWARENESS_CONTEXT);
+    impl PhysicalPixels {
+        fn enter() -> Self { Self(unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }) }
+    }
+    impl Drop for PhysicalPixels {
+        fn drop(&mut self) { unsafe { SetThreadDpiAwarenessContext(self.0); } }
+    }
 
     #[test]
     fn attaching_a_previously_unparented_window_accepts_the_null_previous_parent() {
@@ -871,6 +917,147 @@ mod tests {
     }
 
     #[test]
+    fn rectangular_window_regions_clip_coverage_but_holes_never_claim_it() {
+        use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn};
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow};
+        let _physical = PhysicalPixels::enter();
+        unsafe {
+            let window = CreateWindowExW(Default::default(), w!("STATIC"), w!("wallpaper-region-test"), WS_POPUP,
+                -30000, -30000, 400, 300, None, None, None, None).unwrap();
+            let mut frame = RECT::default();
+            GetWindowRect(window, &mut frame).unwrap();
+            assert_eq!(window_region_bounds(window, frame), Some(frame));
+            let full = CreateRectRgn(0, 0, 400, 300);
+            assert_ne!(SetWindowRgn(window, Some(full), false), 0);
+            assert_eq!(window_region_bounds(window, frame), Some(frame));
+            let inset = CreateRectRgn(1, 2, 399, 298);
+            assert_ne!(SetWindowRgn(window, Some(inset), false), 0);
+            assert_eq!(window_region_bounds(window, frame), Some(RECT {
+                left: frame.left + 1, top: frame.top + 2, right: frame.right - 1, bottom: frame.bottom - 2,
+            }));
+            let outside = RECT { left: frame.left - 20, top: frame.top - 20, right: frame.right + 20, bottom: frame.bottom + 20 };
+            assert_eq!(window_region_bounds(window, outside), window_region_bounds(window, frame));
+            let holes = CreateRectRgn(0, 0, 400, 300);
+            let hole = CreateRectRgn(100, 100, 200, 200);
+            assert_eq!(CombineRgn(Some(holes), Some(holes), Some(hole), RGN_DIFF).0, 3);
+            let _ = DeleteObject(hole.into());
+            assert_ne!(SetWindowRgn(window, Some(holes), false), 0);
+            assert_eq!(window_region_bounds(window, frame), None);
+            let empty = CreateRectRgn(0, 0, 0, 0);
+            assert_ne!(SetWindowRgn(window, Some(empty), false), 0);
+            assert_eq!(window_region_bounds(window, frame), None);
+            DestroyWindow(window).unwrap();
+        }
+    }
+
+    #[test]
+    fn native_window_coverage_resumes_on_resize_hide_minimize_destroy_and_desktop_z_order() {
+        let _serial = COVERAGE_TEST.lock();
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_TOP, LWA_COLORKEY, SW_MINIMIZE, SWP_NOZORDER};
+        let _physical = PhysicalPixels::enter();
+        unsafe {
+            let host = CreateWindowExW(Default::default(), w!("STATIC"), w!("wallpaper-coverage-host"), WS_POPUP,
+                -30000, -30000, 400, 300, None, None, None, None).unwrap();
+            let cover = CreateWindowExW(Default::default(), w!("STATIC"), w!("wallpaper-coverage-app"), WS_POPUP,
+                -30000, -30000, 400, 300, None, None, None, None).unwrap();
+            let mut bounds = RECT::default();
+            GetWindowRect(cover, &mut bounds).unwrap();
+            let layout = Layout::new(vec![DisplayArea { id: "test-offscreen".into(), bounds, work: bounds }]).unwrap();
+            let surface = Surface { host: host.0 as isize, layout: Some(layout), ..Surface::default() };
+            let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            SetWindowPos(host, Some(HWND_TOP), bounds.left, bounds.top, 400, 300, flags).unwrap();
+            let _ = ShowWindow(cover, SW_SHOWNOACTIVATE);
+            SetWindowPos(cover, Some(HWND_TOP), bounds.left, bounds.top, 400, 300, flags).unwrap();
+            assert_eq!(opaque_bounds(cover, surface.id, 0), Some(bounds), "visible offscreen fixture must expose valid DWM bounds");
+            assert_eq!(windows_cover(&surface, std::process::id()), [false]);
+            assert_eq!(windows_cover(&surface, 0), [true]);
+            SetWindowLongPtrW(cover, GWL_EXSTYLE, WS_EX_TRANSPARENT.0 as isize);
+            assert_eq!(windows_cover(&surface, 0), [false]);
+            SetWindowLongPtrW(cover, GWL_EXSTYLE, WS_EX_LAYERED.0 as isize);
+            SetLayeredWindowAttributes(cover, COLORREF(0), 128, LWA_ALPHA).unwrap();
+            assert_eq!(windows_cover(&surface, 0), [false]);
+            SetLayeredWindowAttributes(cover, COLORREF(0), 255, LWA_ALPHA).unwrap();
+            assert_eq!(windows_cover(&surface, 0), [true]);
+            SetLayeredWindowAttributes(cover, COLORREF(0), 255, LWA_COLORKEY).unwrap();
+            assert_eq!(opaque_bounds(cover, surface.id, 0), None, "color-keyed windows cannot establish opaque coverage");
+            assert_eq!(windows_cover(&surface, 0), [false]);
+            SetWindowLongPtrW(cover, GWL_EXSTYLE, 0);
+            SetWindowPos(cover, None, bounds.left, bounds.top, 399, 300, flags | SWP_NOZORDER).unwrap();
+            assert_eq!(windows_cover(&surface, 0), [false]);
+            SetWindowPos(cover, None, bounds.left, bounds.top, 400, 300, flags | SWP_NOZORDER).unwrap();
+            assert_eq!(windows_cover(&surface, 0), [true]);
+            let _ = ShowWindow(cover, SW_HIDE);
+            assert_eq!(windows_cover(&surface, 0), [false]);
+            let _ = ShowWindow(cover, SW_SHOWNOACTIVATE);
+            assert_eq!(windows_cover(&surface, 0), [true]);
+            let _ = ShowWindow(cover, SW_MINIMIZE);
+            assert_eq!(windows_cover(&surface, 0), [false]);
+            let _ = ShowWindow(cover, SW_SHOWNOACTIVATE);
+            SetWindowPos(cover, Some(HWND_TOP), bounds.left, bounds.top, 400, 300, flags).unwrap();
+            assert_eq!(windows_cover(&surface, 0), [true]);
+            SetWindowPos(host, Some(HWND_TOP), bounds.left, bounds.top, 400, 300, flags).unwrap();
+            assert_eq!(windows_cover(&surface, 0), [false]);
+            SetWindowPos(cover, Some(HWND_TOP), bounds.left, bounds.top, 400, 300, flags).unwrap();
+            assert_eq!(windows_cover(&surface, 0), [true]);
+            DestroyWindow(cover).unwrap();
+            assert_eq!(windows_cover(&surface, 0), [false]);
+            DestroyWindow(host).unwrap();
+        }
+    }
+
+    #[test]
+    fn native_icon_owner_cutoff_and_nested_hosts_ignore_apps_behind_the_desktop() {
+        let _serial = COVERAGE_TEST.lock();
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOP, RegisterClassW, UnregisterClassW, WNDCLASSW, WS_VISIBLE};
+        unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> windows::Win32::Foundation::LRESULT {
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
+        let _physical = PhysicalPixels::enter();
+        unsafe {
+            let instance = GetModuleHandleW(None).unwrap();
+            let class = w!("SHELLDLL_DefView");
+            for name in [class, w!("WorkerW")] {
+                assert_ne!(RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(procedure), hInstance: instance.into(), lpszClassName: name, ..Default::default() }), 0);
+            }
+            let host = CreateWindowExW(Default::default(), w!("STATIC"), w!("wallpaper-nested-host"), WS_POPUP,
+                -30000, -30000, 400, 300, None, None, None, None).unwrap();
+            let nested = CreateWindowExW(Default::default(), w!("STATIC"), w!("wallpaper-nested-worker"), WS_CHILD,
+                0, 0, 400, 300, Some(host), None, None, None).unwrap();
+            let icons = CreateWindowExW(Default::default(), w!("WorkerW"), w!("wallpaper-icon-owner"), WS_POPUP,
+                -30000, -30000, 400, 300, None, None, Some(instance.into()), None).unwrap();
+            CreateWindowExW(Default::default(), class, w!("wallpaper-test-icons"), WS_CHILD | WS_VISIBLE,
+                0, 0, 400, 300, Some(icons), None, Some(instance.into()), None).unwrap();
+            let cover = CreateWindowExW(Default::default(), w!("STATIC"), w!("wallpaper-desktop-app"), WS_POPUP,
+                -30000, -30000, 400, 300, None, None, None, None).unwrap();
+            CreateWindowExW(Default::default(), class, w!("wallpaper-file-explorer-view"), WS_CHILD | WS_VISIBLE,
+                0, 0, 400, 300, Some(cover), None, Some(instance.into()), None).unwrap();
+            let mut bounds = RECT::default();
+            GetWindowRect(cover, &mut bounds).unwrap();
+            let layout = Layout::new(vec![DisplayArea { id: "test-offscreen".into(), bounds, work: bounds }]).unwrap();
+            let surface = Surface { host: nested.0 as isize, layout: Some(layout), ..Surface::default() };
+            let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            SetWindowPos(host, Some(HWND_TOP), bounds.left, bounds.top, 400, 300, flags).unwrap();
+            let _ = ShowWindow(icons, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(cover, SW_SHOWNOACTIVATE);
+            assert!(desktop_icon_owner(icons));
+            assert!(!desktop_icon_owner(cover));
+            SetWindowPos(cover, Some(HWND_TOP), bounds.left, bounds.top, 400, 300, flags).unwrap();
+            assert_eq!(windows_cover(&surface, 0), [true]);
+            SetWindowPos(icons, Some(HWND_TOP), bounds.left, bounds.top, 400, 300, flags).unwrap();
+            assert_eq!(windows_cover(&surface, 0), [false]);
+            SetWindowPos(cover, Some(HWND_TOP), bounds.left, bounds.top, 400, 300, flags).unwrap();
+            assert_eq!(windows_cover(&surface, 0), [true]);
+            DestroyWindow(cover).unwrap();
+            assert_eq!(windows_cover(&surface, 0), [false]);
+            DestroyWindow(icons).unwrap();
+            DestroyWindow(host).unwrap();
+            UnregisterClassW(class, Some(instance.into())).unwrap();
+            UnregisterClassW(w!("WorkerW"), Some(instance.into())).unwrap();
+        }
+    }
+
+    #[test]
     fn snapped_union_covers_negative_monitor_but_a_real_hole_keeps_playing() {
         let screen = RECT { left: -1920, top: -300, right: 0, bottom: 780 };
         let work = RECT { bottom: 732, ..screen };
@@ -890,6 +1077,26 @@ mod tests {
         assert!(!union_covers(work, &[dialog]));
         assert!(union_covers(work, &[dialog, work]));
         assert!(union_covers(work, &[work, dialog]));
+    }
+
+    #[test]
+    fn rectangle_union_matches_pixel_coverage_with_negative_coordinates_and_overlaps() {
+        let area = RECT { left: -12, top: -8, right: 12, bottom: 8 };
+        let mut seed = 0x5747u32;
+        let mut coordinate = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed % 49) as i32 - 24
+        };
+        for _ in 0..400 {
+            let windows: Vec<_> = (0..12).map(|_| {
+                let (x1, x2, y1, y2) = (coordinate(), coordinate(), coordinate(), coordinate());
+                RECT { left: x1.min(x2), right: x1.max(x2), top: y1.min(y2), bottom: y1.max(y2) }
+            }).collect();
+            let expected = (area.left..area.right).all(|x| (area.top..area.bottom).all(|y| {
+                windows.iter().any(|r| r.left <= x && x < r.right && r.top <= y && y < r.bottom)
+            }));
+            assert_eq!(union_covers(area, &windows), expected, "{windows:?}");
+        }
     }
 
     #[test]

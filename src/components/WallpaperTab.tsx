@@ -1,11 +1,12 @@
-// One live preview, lightweight seasonal thumbnails, and an explicitly applied desktop draft.
-import { useCallback, useEffect, useRef, useState } from "react";
+// One live preview, static scene thumbnails, and an explicitly applied desktop draft.
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Battery, Check, Download, Image, Leaf, LoaderCircle, Pause, Play, RotateCcw, Save, SlidersHorizontal, Trash2, Upload } from "lucide-react";
 import { getHub, setHub, useHub } from "../engine/DataHub";
 import { useI18n, type TranslationKey } from "../i18n";
 import { errorMessage, ipc } from "../lib/ipc";
-import { BUILTIN_WALLPAPERS, DEFAULT_WALLPAPER_SETTINGS, MAX_WALLPAPER_FILE_BYTES, MAX_WALLPAPER_PRESETS, WALLPAPER_SEASONS, parseWallpaper, wallpaperFile } from "../lib/wallpaper";
-import type { Settings, WallpaperPreset, WallpaperSeason, WallpaperSettings } from "../types/winglass";
+import { BUILTIN_WALLPAPERS, MAX_WALLPAPER_FILE_BYTES, MAX_WALLPAPER_PRESETS, WALLPAPER_LIGHTING, WALLPAPER_SEASONS, normalizeWallpaperSettings, parseWallpaper, wallpaperFile } from "../lib/wallpaper";
+import { wallpaperStyles } from "../lib/wallpaperStyles";
+import type { Settings, WallpaperLighting, WallpaperPreset, WallpaperScene, WallpaperSeason, WallpaperSettings, WallpaperVariant } from "../types/winglass";
 import { AsciiLandscape } from "./AsciiLandscape";
 import { LiquidGlassToggle } from "./LiquidGlassToggle";
 import "./WallpaperTab.css";
@@ -16,7 +17,7 @@ function commitWallpaper(mutate: (current: WallpaperSettings) => WallpaperSettin
   const write = wallpaperWrites.then(async () => {
     // Do not capture the Settings prop, or use the optimistic shared patchSettings helper.
     const current = getHub().settings ?? await ipc.getSettings();
-    const wallpaper = mutate(structuredClone(current.wallpaper ?? DEFAULT_WALLPAPER_SETTINGS));
+    const wallpaper = mutate(normalizeWallpaperSettings(structuredClone(current.wallpaper)));
     const saved = await ipc.updateSettings({ ...current, wallpaper }, applyWallpaper);
     setHub({ settings: saved });
     return saved;
@@ -32,15 +33,17 @@ class WallpaperInputError extends Error {
 type Feedback = { key: TranslationKey; error?: boolean; params?: { error: string } };
 const cleanName = (name: string) => name.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 60);
 
-/** Pure CSS: the library never allocates extra canvases or animation loops. */
-function SceneThumbnail({ season, className = "" }: { season: WallpaperSeason; className?: string }) {
+/** The library never allocates extra canvases or animation loops. */
+function SceneThumbnail({ preset, className = "" }: { preset: WallpaperPreset; className?: string }) {
   return (
-    <span className={`wp-thumb ${className}`} data-season={season} aria-hidden="true">
-      <span className="wp-thumb-sun" />
-      <span className="wp-thumb-mountains" />
-      <span className="wp-thumb-water" />
-      <span className="wp-thumb-shore" />
-      <span className="wp-thumb-tree" />
+    <span className={`wp-thumb ${className}`} data-season={preset.season} data-scene={preset.scene} aria-hidden="true">
+      {preset.scene === "lakeside" ? <>
+        <span className="wp-thumb-sun" />
+        <span className="wp-thumb-mountains" />
+        <span className="wp-thumb-water" />
+        <span className="wp-thumb-shore" />
+        <span className="wp-thumb-tree" />
+      </> : <img src={`/wallpapers/${preset.scene}-${preset.variant}.webp`} alt="" loading="lazy" decoding="async" />}
     </span>
   );
 }
@@ -59,7 +62,7 @@ function WallpaperSlider({ label, value, min, max, step, format, onChange }: {
 
 export function WallpaperTab({ s }: { s: Settings }) {
   const { t, locale } = useI18n();
-  const actual = s.wallpaper ?? DEFAULT_WALLPAPER_SETTINGS;
+  const actual = useMemo(() => normalizeWallpaperSettings(s.wallpaper), [s.wallpaper]);
   const [draft, setDraft] = useState<WallpaperPreset>(() => ({ ...actual.active }));
   const [fps, setFps] = useState<WallpaperSettings["fps"]>(actual.fps);
   const [pauseOnBattery, setPauseOnBattery] = useState(actual.pauseOnBattery);
@@ -67,6 +70,8 @@ export function WallpaperTab({ s }: { s: Settings }) {
   const [selectedSavedId, setSelectedSavedId] = useState<string | null>(() => actual.saved.some((p) => p.id === actual.active.id) ? actual.active.id : null);
   const [paused, setPaused] = useState(() => window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   const [ready, setReady] = useState(false);
+  const [previewRevision, setPreviewRevision] = useState(0);
+  const [previewAttempt, setPreviewAttempt] = useState(0);
   const [rendererError, setRendererError] = useState(false);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
@@ -77,7 +82,11 @@ export function WallpaperTab({ s }: { s: Settings }) {
   const batteryPaused = pauseOnBattery && Boolean(battery?.hasBattery && !battery.charging);
   const selectedSaved = actual.saved.find((preset) => preset.id === selectedSavedId);
   const seasonName = (season: WallpaperSeason) => t(`wallpaper.season.${season}`);
-  const presetName = (preset: WallpaperPreset) => preset.name || seasonName(preset.season);
+  const sceneName = (scene: WallpaperScene) => t(`wallpaper.scene.${scene}`);
+  const lightingName = (lighting: WallpaperLighting) => t(`wallpaper.lighting.${lighting}`);
+  const variantName = (variant: WallpaperVariant) => t(`wallpaper.variant.${variant}`);
+  const variationName = (preset: WallpaperPreset) => preset.scene === "lakeside" ? seasonName(preset.season) : variantName(preset.variant);
+  const presetName = (preset: WallpaperPreset) => preset.name || sceneName(preset.scene);
   const number = (value: number) => value.toLocaleString(locale, { maximumFractionDigits: 2 });
   const percent = (value: number) => value.toLocaleString(locale, { style: "percent", maximumFractionDigits: 0 });
   const handleReady = useCallback(() => { setReady(true); setRendererError(false); }, []);
@@ -108,8 +117,12 @@ export function WallpaperTab({ s }: { s: Settings }) {
   };
 
   const choose = (preset: WallpaperPreset, saved: boolean) => {
+    if (rendererError) setPreviewAttempt((value) => value + 1);
+    setReady(false);
+    setRendererError(false);
+    setPreviewRevision((value) => value + 1);
     setDraft({ ...preset });
-    setName(preset.name);
+    setName(preset.name || sceneName(preset.scene));
     setSelectedSavedId(saved ? preset.id : null);
     setFeedback(null);
   };
@@ -183,13 +196,14 @@ export function WallpaperTab({ s }: { s: Settings }) {
           <span className="wp-status" data-enabled={actual.enabled} data-testid="wallpaper-status"><span aria-hidden="true" />{t(actual.enabled ? "wallpaper.enabled" : "wallpaper.disabled")}</span>
         </div>
         <figure className="wp-preview" aria-label={t("wallpaper.preview")}>
-          <SceneThumbnail season={draft.season} className="wp-preview-fallback" />
-          <AsciiLandscape preset={draft} fps={s.ecoMode ? 15 : fps} paused={isPreviewPaused} className="wp-scene" onReady={handleReady} onError={handleError} />
-          <div className="wp-preview-badges" aria-hidden="true"><span>ASCII</span><span>{seasonName(draft.season)}</span></div>
-          <figcaption className="wp-preview-caption"><span>{t("wallpaper.preview")}</span><span>{cleanName(name) || seasonName(draft.season)}</span></figcaption>
+          <SceneThumbnail preset={draft} className="wp-preview-fallback" />
+          <AsciiLandscape key={previewAttempt} preset={draft} fps={s.ecoMode ? 15 : fps} paused={isPreviewPaused} readinessKey={previewRevision} className="wp-scene" onReady={handleReady} onError={handleError} />
+          <div className="wp-preview-badges" aria-hidden="true"><span>ASCII</span><span>{draft.scene === "lakeside" ? lightingName(draft.lighting) : variantName(draft.variant)}</span></div>
+          <figcaption className="wp-preview-caption"><span>{sceneName(draft.scene)}</span><span>{cleanName(name) || sceneName(draft.scene)}</span></figcaption>
           <button type="button" className="wp-preview-toggle lb-focus" disabled={rendererError || busy} aria-label={t(paused ? "wallpaper.play" : "wallpaper.pause")} title={t(paused ? "wallpaper.play" : "wallpaper.pause")} aria-pressed={!paused} onClick={() => setPaused((value) => !value)}>
             {paused ? <Play size={15} fill="currentColor" /> : <Pause size={15} fill="currentColor" />}
           </button>
+          {!ready && !rendererError && <div className="wp-preview-loading" role="status"><LoaderCircle size={16} className="animate-spin" aria-hidden="true" />{t("wallpaper.loading")}</div>}
           {rendererError && <div className="wp-preview-error" role="status">{t("wallpaper.unsupported")}</div>}
         </figure>
         <div className="wp-apply-row" data-setting={t("wallpaper.apply")}>
@@ -209,13 +223,12 @@ export function WallpaperTab({ s }: { s: Settings }) {
         <section className="lgs-glass wp-panel" data-setting={t("wallpaper.library")}>
           <div className="wp-panel-heading"><h3><Image size={15} aria-hidden="true" />{t("wallpaper.library")}</h3></div>
           <div className="wp-seasons">
-            {WALLPAPER_SEASONS.map((season) => {
-              const preset = BUILTIN_WALLPAPERS.find((item) => item.season === season)!;
-              const selected = draft.season === season && !selectedSavedId;
+            {BUILTIN_WALLPAPERS.map((preset) => {
+              const selected = draft.scene === preset.scene && !selectedSavedId;
               return (
-                <button type="button" key={season} className="wp-preset lb-focus" aria-pressed={selected} data-testid={`wallpaper-preset-${season}`} data-setting={seasonName(season)} onClick={() => choose(preset, false)}>
-                  <SceneThumbnail season={season} />
-                  <span className="wp-preset-label"><span>{seasonName(season)}</span>{selected && <Check size={12} aria-hidden="true" />}</span>
+                <button type="button" key={preset.scene} className="wp-preset lb-focus" aria-pressed={selected} data-testid={`wallpaper-preset-${preset.scene}`} data-setting={sceneName(preset.scene)} onClick={() => choose(preset, false)}>
+                  <SceneThumbnail preset={preset} />
+                  <span className="wp-preset-label"><span>{sceneName(preset.scene)}</span>{selected && <Check size={12} aria-hidden="true" />}</span>
                 </button>
               );
             })}
@@ -225,7 +238,29 @@ export function WallpaperTab({ s }: { s: Settings }) {
         <div className="wp-lower-grid">
           <section className="lgs-glass wp-panel" data-setting={t("wallpaper.customize")}>
             <div className="wp-panel-heading"><h3><SlidersHorizontal size={15} aria-hidden="true" />{t("wallpaper.customize")}</h3><span className="wp-subtle">{t("wallpaper.preview")}</span></div>
+            {draft.scene === "lakeside" ? <div className="wp-moods" data-setting={t("wallpaper.lighting")}>
+              <span id="wallpaper-lighting-label">{t("wallpaper.lighting")}</span>
+              <div className="wp-choice-grid" role="group" aria-labelledby="wallpaper-lighting-label">
+                {WALLPAPER_LIGHTING.map((lighting) => <button type="button" key={lighting} className="wp-choice lb-focus" data-lighting={lighting} data-testid={`wallpaper-lighting-${lighting}`} aria-pressed={draft.lighting === lighting} onClick={() => setDraft((current) => ({ ...current, lighting }))}><span aria-hidden="true" />{lightingName(lighting)}</button>)}
+              </div>
+            </div> : <div className="wp-moods" data-setting={t("wallpaper.variants")}>
+              <span id="wallpaper-variants-label">{t("wallpaper.variants")}</span>
+              <p className="wp-variants-hint" id="wallpaper-variants-hint">{t("wallpaper.variantsHint")}</p>
+              <div className="wp-variant-grid" role="group" aria-labelledby="wallpaper-variants-label" aria-describedby="wallpaper-variants-hint">
+                {wallpaperStyles(draft.scene).map((style) => <button type="button" key={style.id} className="wp-variant lb-focus" data-testid={`wallpaper-variant-${style.id}`} aria-pressed={draft.variant === style.id} onClick={() => setDraft((current) => ({ ...current, variant: style.id }))}>
+                  <span className="wp-variant-colors" aria-hidden="true">{[...style.tones.slice(0, 4), style.accent].map((color, index) => <span key={index} style={{ backgroundColor: color }} />)}</span>
+                  <span className="wp-variant-name">{variantName(style.id)}{draft.variant === style.id && <Check size={12} aria-hidden="true" />}</span>
+                </button>)}
+              </div>
+            </div>}
+            {draft.scene === "lakeside" && <div className="wp-moods" data-setting={t("wallpaper.season")}>
+              <span id="wallpaper-season-label">{t("wallpaper.season")}</span>
+              <div className="wp-season-options" role="group" aria-labelledby="wallpaper-season-label">
+                {WALLPAPER_SEASONS.map((season) => <button type="button" key={season} className="wp-choice lb-focus" data-testid={`wallpaper-season-${season}`} aria-pressed={draft.season === season} onClick={() => setDraft((current) => ({ ...current, season }))}>{seasonName(season)}</button>)}
+              </div>
+            </div>}
             <div className="wp-sliders">
+              <WallpaperSlider label={t("wallpaper.brightness")} min={0.5} max={1.5} step={0.05} value={draft.brightness} format={percent} onChange={(brightness) => setDraft((current) => ({ ...current, brightness }))} />
               <WallpaperSlider label={t("wallpaper.speed")} min={0.25} max={1.5} step={0.05} value={draft.speed} format={(value) => `${number(value)}×`} onChange={(speed) => setDraft((current) => ({ ...current, speed }))} />
               <WallpaperSlider label={t("wallpaper.density")} min={0.75} max={1.5} step={0.05} value={draft.density} format={percent} onChange={(density) => setDraft((current) => ({ ...current, density }))} />
               <WallpaperSlider label={t("wallpaper.glow")} min={0} max={1} step={0.05} value={draft.glow} format={percent} onChange={(glow) => setDraft((current) => ({ ...current, glow }))} />
@@ -254,7 +289,7 @@ export function WallpaperTab({ s }: { s: Settings }) {
             </div>
             {actual.saved.length === 0 ? <div className="wp-empty"><Image size={24} strokeWidth={1.25} aria-hidden="true" /><p>{t("wallpaper.empty")}</p></div> : (
               <div className="wp-saved-list lb-thin-scroll" aria-label={t("wallpaper.saved")}>
-                {actual.saved.map((preset) => <button type="button" key={preset.id} className="wp-saved-preset lb-focus" aria-pressed={selectedSavedId === preset.id} onClick={() => choose(preset, true)}><SceneThumbnail season={preset.season} /><span><strong>{presetName(preset)}</strong><span>{seasonName(preset.season)}</span></span>{selectedSavedId === preset.id && <Check size={13} aria-hidden="true" />}</button>)}
+                {actual.saved.map((preset) => <button type="button" key={preset.id} className="wp-saved-preset lb-focus" aria-pressed={selectedSavedId === preset.id} onClick={() => choose(preset, true)}><SceneThumbnail preset={preset} /><span><strong>{presetName(preset)}</strong><span>{sceneName(preset.scene)} · {variationName(preset)}</span></span>{selectedSavedId === preset.id && <Check size={13} aria-hidden="true" />}</button>)}
               </div>
             )}
             <div className="wp-collection-actions">

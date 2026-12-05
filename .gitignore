@@ -49,3 +49,6 @@ _promo_assets/
 _promo_video/
 exports/
 .dev-data/
+
+# Offline wallpaper source videos (only compact generated assets are bundled)
+/video_to_ascii/

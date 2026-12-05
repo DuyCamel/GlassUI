@@ -46,7 +46,7 @@ import type {
   ShelfItem,
 } from "../types/winglass";
 
-/** An extra dock on another screen (« Dock sur tous les écrans »): no live glass, no auto-hide, no genie targets. */
+/** An extra dock on another screen (« Dock sur tous les écrans »): no live glass or genie targets. */
 export const isExtraDock = new URLSearchParams(window.location.search).has("extra");
 
 export type HitRect = [number, number, number, number];
@@ -229,8 +229,9 @@ export interface AppEvents {
   "dock:position-changed": DockPosition;
   "dock:layout": DockLayout;
   "dock:fullscreen": boolean;
-  /** Dock auto-hidden (pointer left); only the dock window slides away for it. */
   "dock:autohide": boolean;
+  /** Only the named extra dock slides away; the main dock keeps its own event. */
+  "dock:autohide-extra": { label: string; hidden: boolean };
   "layout:changed": { source: string; layout: LayoutItem[] };
   "provider:update": ProviderResult;
   "telemetry:sample": TelemetrySample;

@@ -30,8 +30,7 @@ use windows::core::{BOOL, w};
 /// Fast 230 ms, Normal 310 ms (default), Smooth 410 ms; the other styles scale with it.
 const NORMAL_MS: u32 = 310;
 static SPEED_MS: AtomicU32 = AtomicU32::new(NORMAL_MS);
-/// Freeze frame after a restore: held while the app presents its first frames, then faded out.
-const HOLD: Duration = Duration::from_millis(100);
+/// Crossfade the landed picture while the restored app presents its first frames.
 const FADE: Duration = Duration::from_millis(120);
 /// Instant style: Windows' transition stays off this long after the state change, then comes back.
 const INSTANT_SETTLE: Duration = Duration::from_millis(250);
@@ -434,11 +433,11 @@ pub fn restore(hwnd: HWND, icon: RECT, focus: fn(HWND)) {
             funnel.frame(1.0);
             funnel.show();
             run_frames(style.ms(true), true, Some(RESTORE_EASE), |p| funnel.frame(p));
-            // The landed funnel is the window's picture where it returns: it stays up while the window
-            // is restored under it, until the app has presented, then fades (no blank or double frame).
+            // Wait for composition before fading, without a fixed freeze over the running app.
             restore_window(h);
             focus(h);
-            funnel.hold_and_fade(HOLD, FADE);
+            unsafe { let _ = DwmFlush(); }
+            funnel.hold_and_fade(Duration::ZERO, FADE);
             set_transitions(h, true);
             return;
         }
@@ -460,7 +459,7 @@ pub fn restore(hwnd: HWND, icon: RECT, focus: fn(HWND)) {
         restore_window(h);
         focus(h);
         if let Some(freeze) = freeze {
-            freeze.hold_and_fade(HOLD, FADE);
+            freeze.hold_and_fade(Duration::ZERO, FADE);
         }
         set_transitions(h, true);
     });
@@ -522,8 +521,12 @@ fn restored_bounds(hwnd: HWND) -> Option<Rf> {
         }
         let (dx, dy) = ((mi.rcWork.left - mi.rcMonitor.left) as f32, (mi.rcWork.top - mi.rcMonitor.top) as f32);
         let r = Rf::from_rect(normal);
+        let outer = Rf { l: r.l + dx, t: r.t + dy, r: r.r + dx, b: r.b + dy };
+        if let Some(frame) = super::genie_funnel::restored_frame(hwnd, outer) {
+            return sane(frame);
+        }
         // ≈7 px invisible resize border each side (left, right, bottom) on Windows 10/11.
-        sane(Rf { l: r.l + dx + 7.0, t: r.t + dy, r: r.r + dx - 7.0, b: r.b + dy - 7.0 })
+        sane(Rf { l: outer.l + 7.0, t: outer.t, r: outer.r - 7.0, b: outer.b - 7.0 })
     }
 }
 
@@ -970,7 +973,6 @@ impl Freeze {
         }
         unsafe {
             let instance = GetModuleHandleW(None).ok()?;
-            // Same class as the strip overlay (registered by Overlay::new, which always runs first).
             let hwnd = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
                 w!("WinGlassGenie"),
@@ -990,7 +992,6 @@ impl Freeze {
             let mem = CreateCompatibleDC(Some(screen));
             let bmp = CreateCompatibleBitmap(screen, w, h);
             let old = SelectObject(mem, bmp.into());
-            // The composed screen there is the landed strips: the window's last picture where it returns.
             let copied = BitBlt(mem, 0, 0, w, h, Some(screen), l, t, SRCCOPY | CAPTUREBLT).is_ok();
             // Constant alpha only (AlphaFormat 0): BitBlt leaves the alpha channel at 0.
             let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 0 };
@@ -1025,7 +1026,7 @@ impl Freeze {
         use windows::Win32::Graphics::Gdi::{AC_SRC_OVER, BLENDFUNCTION};
         use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
         let start = Instant::now();
-        while start.elapsed() < hold + fade {
+        loop {
             let k = start.elapsed().saturating_sub(hold).as_secs_f32() / fade.as_secs_f32();
             let alpha = (255.0 * (1.0 - smooth(k))).round() as u8;
             let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: 0 };
@@ -1034,6 +1035,9 @@ impl Freeze {
                 if DwmFlush().is_err() {
                     std::thread::sleep(Duration::from_millis(16));
                 }
+            }
+            if k >= 1.0 {
+                break;
             }
         }
     }
@@ -1279,7 +1283,7 @@ mod tests {
             set_transitions(hwnd, false);
             let _ = ShowWindow(hwnd, SW_RESTORE);
             if let Some(f) = freeze {
-                f.hold_and_fade(HOLD, FADE);
+                f.hold_and_fade(Duration::ZERO, FADE);
             }
             set_transitions(hwnd, true);
             pump(600);

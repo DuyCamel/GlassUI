@@ -42,6 +42,7 @@ struct Level {
 /// The window's picture and its mip chain (each level half the previous one, down to 8 px).
 pub struct Snap {
     levels: Vec<Level>,
+    frame: Option<(Rf, Rf)>,
 }
 
 impl Snap {
@@ -50,7 +51,18 @@ impl Snap {
         while let Some(next) = levels.last().filter(|l| l.w >= 16 && l.h >= 16).map(half) {
             levels.push(next);
         }
-        Snap { levels }
+        Snap { levels, frame: None }
+    }
+
+    fn restored_frame(&self, outer: Rf) -> Option<Rf> {
+        let (source, visible) = self.frame?;
+        if ((source.r - source.l) - (outer.r - outer.l)).abs() > 1.0
+            || ((source.b - source.t) - (outer.b - outer.t)).abs() > 1.0
+        {
+            return None;
+        }
+        let (dx, dy) = (outer.l - source.l, outer.t - source.t);
+        Some(Rf { l: visible.l + dx, t: visible.t + dy, r: visible.r + dx, b: visible.b + dy })
     }
 
     /// Same size (within 10 %) as the window frame `win`: a picture of a resized window is not reused.
@@ -124,6 +136,12 @@ pub fn recall(hwnd: HWND, win: Rf) -> Option<Arc<Snap>> {
     let cache = SNAPS.lock();
     let (_, snap) = cache.iter().find(|(h, _)| *h == hwnd.0 as isize)?;
     snap.fits(win).then(|| snap.clone())
+}
+
+pub fn restored_frame(hwnd: HWND, outer: Rf) -> Option<Rf> {
+    let cache = SNAPS.lock();
+    let (_, snap) = cache.iter().find(|(h, _)| *h == hwnd.0 as isize)?;
+    snap.restored_frame(outer)
 }
 
 /// Screen rows the funnel covers at this frame: (top, bottom), `None` when thinner than half a pixel.
@@ -241,7 +259,9 @@ pub fn capture(hwnd: HWND, vis: Rf) -> Option<Arc<Snap>> {
         let start = ((oy + row) * ww + ox) as usize;
         px.extend(full[start..start + sw as usize].iter().map(|p| p | 0xFF00_0000));
     }
-    Some(Arc::new(Snap::new(sw as usize, sh as usize, px)))
+    let mut snap = Snap::new(sw as usize, sh as usize, px);
+    snap.frame = Some((Rf::from_rect(wr), vis));
+    Some(Arc::new(snap))
 }
 
 /// One layered window covering the window and the icon, redrawn per frame from the snapshot.
@@ -371,16 +391,20 @@ impl Funnel {
     /// few frames after SW_RESTORE), then fades out over `fade`, one DWM frame at a time.
     pub fn hold_and_fade(&self, hold: Duration, fade: Duration) {
         let start = Instant::now();
-        // Only the alpha changes: one pixel is "dirty", nothing is re-uploaded.
-        let one = Some(RECT { left: 0, top: 0, right: 1, bottom: 1 });
-        while start.elapsed() < hold + fade {
-            let k = (start.elapsed().saturating_sub(hold).as_secs_f32() / fade.as_secs_f32()).min(1.0);
-            self.present((255.0 * (1.0 - k * k * (3.0 - 2.0 * k))).round() as u8, one);
+        while start.elapsed() < hold {
             if unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_err() {
                 std::thread::sleep(Duration::from_millis(16));
             }
         }
+        let one = Some(RECT { left: 0, top: 0, right: 1, bottom: 1 });
+        // Share the animation's vblank sampling and present alpha zero before the overlay is destroyed.
+        super::genie::run_frames(fade.as_millis() as u64, false, None, |p| self.present(handoff_alpha(p), one));
     }
+}
+
+fn handoff_alpha(p: f32) -> u8 {
+    let k = p.clamp(0.0, 1.0);
+    (255.0 * (1.0 - k * k * (3.0 - 2.0 * k))).round() as u8
 }
 
 fn dirty_union(a: RECT, b: RECT) -> Option<RECT> {
@@ -572,6 +596,33 @@ mod tests {
         assert_eq!(mix(0xFF00_0000, 0xFFFF_FFFF, 0), 0xFF00_0000);
         assert_eq!(mix(0xFF00_0000, 0xFFFF_FFFF, 128), 0xFF7F_7F7F);
         assert_eq!(mix(0x0010_2030, 0x0030_2010, 128), 0x0020_2020);
+    }
+
+    #[test]
+    fn restored_frames_preserve_captured_borders_and_follow_window_moves() {
+        let source = Rf { l: 89.0, t: 100.0, r: 127.0, b: 127.0 };
+        let visible = Rf { l: 100.0, t: 100.0, r: 116.0, b: 116.0 };
+        let mut snap = Snap::new(16, 16, vec![0xFF12_3456; 16 * 16]);
+        assert!(snap.restored_frame(source).is_none());
+        snap.frame = Some((source, visible));
+        assert_eq!(snap.restored_frame(source), Some(visible));
+        let moved = Rf { l: source.l - 1900.0, t: source.t - 200.0, r: source.r - 1900.0, b: source.b - 200.0 };
+        assert_eq!(snap.restored_frame(moved), Some(Rf { l: -1800.0, t: -100.0, r: -1784.0, b: -84.0 }));
+        assert!(snap.restored_frame(Rf { r: source.r + 4.0, ..source }).is_none());
+        assert!(snap.restored_frame(Rf { b: source.b + 4.0, ..source }).is_none());
+    }
+
+    #[test]
+    fn handoff_fades_monotonically_to_a_fully_transparent_last_frame() {
+        for hz in [30.0f32, 60.0, 120.0, 144.0, 240.0] {
+            let frames = (0.064 * hz).ceil() as usize;
+            let alphas: Vec<u8> = (0..=frames).map(|n| handoff_alpha(n as f32 / hz / 0.064)).collect();
+            assert_eq!(alphas.first(), Some(&255));
+            assert_eq!(alphas.last(), Some(&0));
+            assert!(alphas.windows(2).all(|pair| pair[0] >= pair[1]));
+        }
+        assert_eq!(handoff_alpha(-0.1), 255);
+        assert_eq!(handoff_alpha(1.1), 0);
     }
 
     #[test]

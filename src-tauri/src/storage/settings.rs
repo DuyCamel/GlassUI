@@ -165,12 +165,55 @@ impl Default for PrayerConfig {
     }
 }
 
-/// Bounded, procedural wallpaper data only: no paths, URLs, scripts or video sources.
+const WALLPAPER_SCENES: &[&str] = &["lakeside", "arcane", "long-night", "torii", "samurai"];
+const WALLPAPER_LIGHTING: &[&str] = &["original", "day", "dusk", "night"];
+const WALLPAPER_SEASONS: &[&str] = &["spring", "summer", "autumn", "winter", "night"];
+
+fn wallpaper_variants(scene: &str) -> &'static [&'static str] {
+    match scene {
+        "arcane" => &["obsidian-gold", "amethyst-sigil", "viridian-bone", "crimson-relic"],
+        "long-night" => &["honey-linen", "rose-ink", "petrol-copper", "lavender-paper"],
+        "torii" => &["vermilion-jade", "sakura-ink", "malachite-mist", "indigo-brass"],
+        "samurai" => &["glacier-steel", "ember-tide", "jade-storm", "orchid-silver"],
+        _ => &["original"],
+    }
+}
+
+fn default_wallpaper_variant(scene: &str) -> &'static str {
+    wallpaper_variants(scene)[0]
+}
+
+/// Only stored documents need sibling-field migration. Explicit invalid strings are normalized
+/// later; missing old variants retain their lighting selection, and malformed types lose no fields.
+fn repair_stored_wallpaper_variant(value: &mut serde_json::Value) -> bool {
+    let Some(preset) = value.as_object_mut() else { return false };
+    let scene = preset.get("scene").and_then(|v| v.as_str()).unwrap_or("lakeside");
+    let variant = match preset.get("variant") {
+        None => {
+            let index = preset.get("lighting").and_then(|v| v.as_str())
+                .and_then(|lighting| WALLPAPER_LIGHTING.iter().position(|v| *v == lighting)).unwrap_or(0);
+            wallpaper_variants(scene).get(index).copied().unwrap_or_else(|| default_wallpaper_variant(scene))
+        }
+        Some(value) if !value.is_string() => default_wallpaper_variant(scene),
+        Some(_) => return false,
+    };
+    preset.insert("variant".into(), serde_json::Value::String(variant.into()));
+    true
+}
+
+/// Bounded wallpaper parameters and bundled scene keys only: no paths, URLs or scripts.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct WallpaperPreset {
     pub id: String,
     pub name: String,
+    pub scene: String,
+    // A missing field must not inherit the lake's "original" for another scene. Stored documents
+    // migrate with their scene/legacy lighting first; other partial values normalize by scene.
+    #[serde(default)]
+    pub variant: String,
+    pub lighting: String,
+    pub brightness: f64,
     pub season: String,
     pub speed: f64,
     pub density: f64,
@@ -179,7 +222,11 @@ pub struct WallpaperPreset {
 
 impl Default for WallpaperPreset {
     fn default() -> Self {
-        Self { id: "lakeside-summer".into(), name: String::new(), season: "summer".into(), speed: 0.7, density: 1.0, glow: 0.65 }
+        Self {
+            id: "lakeside-summer".into(), name: String::new(), scene: "lakeside".into(), variant: "original".into(),
+            lighting: "original".into(), brightness: 1.0, season: "summer".into(),
+            speed: 0.7, density: 1.0, glow: 0.65,
+        }
     }
 }
 
@@ -191,10 +238,22 @@ impl WallpaperPreset {
         if self.name.chars().count() > 60 || self.name.chars().any(char::is_control) {
             return Err("wallpaper name must contain at most 60 printable characters".into());
         }
-        if !["spring", "summer", "autumn", "winter", "night"].contains(&self.season.as_str()) {
+        if !WALLPAPER_SCENES.contains(&self.scene.as_str()) {
+            return Err("invalid wallpaper scene".into());
+        }
+        if !wallpaper_variants(&self.scene).contains(&self.variant.as_str()) {
+            return Err("invalid wallpaper variant for scene".into());
+        }
+        if !WALLPAPER_LIGHTING.contains(&self.lighting.as_str()) {
+            return Err("invalid wallpaper lighting".into());
+        }
+        if !WALLPAPER_SEASONS.contains(&self.season.as_str()) {
             return Err("invalid wallpaper season".into());
         }
-        for (name, value, min, max) in [("speed", self.speed, 0.25, 1.5), ("density", self.density, 0.75, 1.5), ("glow", self.glow, 0.0, 1.0)] {
+        for (name, value, min, max) in [
+            ("speed", self.speed, 0.25, 1.5), ("density", self.density, 0.75, 1.5),
+            ("glow", self.glow, 0.0, 1.0), ("brightness", self.brightness, 0.5, 1.5),
+        ] {
             if !value.is_finite() || !(min..=max).contains(&value) {
                 return Err(format!("wallpaper {name} must be finite and between {min} and {max}"));
             }
@@ -206,10 +265,16 @@ impl WallpaperPreset {
         self.id = self.id.chars().filter(|c| !c.is_control()).take(80).collect();
         if self.id.is_empty() { self.id = Self::default().id; }
         self.name = self.name.chars().filter(|c| !c.is_control()).take(60).collect();
-        if !["spring", "summer", "autumn", "winter", "night"].contains(&self.season.as_str()) { self.season = "summer".into(); }
+        if !WALLPAPER_SCENES.contains(&self.scene.as_str()) { self.scene = "lakeside".into(); }
+        if !wallpaper_variants(&self.scene).contains(&self.variant.as_str()) {
+            self.variant = default_wallpaper_variant(&self.scene).into();
+        }
+        if !WALLPAPER_LIGHTING.contains(&self.lighting.as_str()) { self.lighting = "original".into(); }
+        if !WALLPAPER_SEASONS.contains(&self.season.as_str()) { self.season = "summer".into(); }
         self.speed = if self.speed.is_finite() { self.speed.clamp(0.25, 1.5) } else { 0.7 };
         self.density = if self.density.is_finite() { self.density.clamp(0.75, 1.5) } else { 1.0 };
         self.glow = if self.glow.is_finite() { self.glow.clamp(0.0, 1.0) } else { 0.65 };
+        self.brightness = if self.brightness.is_finite() { self.brightness.clamp(0.5, 1.5) } else { 1.0 };
     }
 }
 
@@ -401,6 +466,12 @@ impl Settings {
         // A malformed optional wallpaper document must not reset the user's dock / taskbar choices.
         let mut repaired_wallpaper = false;
         if let Some(wallpaper) = document.get_mut("wallpaper") {
+            if let Some(active) = wallpaper.get_mut("active") {
+                repaired_wallpaper |= repair_stored_wallpaper_variant(active);
+            }
+            if let Some(saved) = wallpaper.get_mut("saved").and_then(|v| v.as_array_mut()) {
+                for preset in saved { repaired_wallpaper |= repair_stored_wallpaper_variant(preset); }
+            }
             if serde_json::from_value::<WallpaperConfig>(wallpaper.clone()).is_err() {
                 *wallpaper = serde_json::to_value(WallpaperConfig::default()).unwrap_or_default();
                 repaired_wallpaper = true;
@@ -479,20 +550,193 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_FROST_LEVEL, Settings, WallpaperConfig, WallpaperPreset};
+    use super::{DEFAULT_FROST_LEVEL, Settings, WallpaperConfig, WallpaperPreset, WALLPAPER_LIGHTING, WALLPAPER_SCENES, default_wallpaper_variant, wallpaper_variants};
 
     #[test]
     fn wallpaper_defaults_are_opt_in_and_match_frontend_camel_case_contract() {
         let wallpaper = WallpaperConfig::default();
         assert_eq!(serde_json::to_value(&wallpaper).unwrap(), serde_json::json!({
             "enabled": false,
-            "active": { "id": "lakeside-summer", "name": "", "season": "summer", "speed": 0.7, "density": 1.0, "glow": 0.65 },
+            "active": {
+                "id": "lakeside-summer", "name": "", "scene": "lakeside", "variant": "original", "lighting": "original", "brightness": 1.0,
+                "season": "summer", "speed": 0.7, "density": 1.0, "glow": 0.65,
+            },
             "saved": [], "fps": 24, "pauseOnBattery": true,
         }));
         let (old, _) = Settings::parse(r#"{"schema":7,"theme":"midnight","taskbarMode":"native"}"#);
         assert_eq!(old.wallpaper, wallpaper);
         assert_eq!((old.theme.as_str(), old.taskbar_mode.as_str()), ("midnight", "native"));
         assert!(wallpaper.validate().is_ok());
+    }
+
+    #[test]
+    fn legacy_wallpaper_fields_default_without_losing_customizations_or_inferring_scene_from_id() {
+        let legacy = serde_json::json!({
+            "id": "arcane", "name": "My autumn", "season": "autumn", "speed": 0.9, "density": 1.3, "glow": 0.4,
+        });
+        let doc = serde_json::json!({
+            "schema": 7, "theme": "midnight", "taskbarMode": "native", "language": "vi",
+            "wallpaper": { "enabled": true, "active": legacy.clone(), "saved": [legacy], "fps": 15, "pauseOnBattery": false },
+        });
+        let (settings, _) = Settings::parse(&doc.to_string());
+        assert_eq!((settings.theme.as_str(), settings.taskbar_mode.as_str(), settings.language.as_str()), ("midnight", "native", "vi"));
+        assert!(settings.wallpaper.enabled);
+        assert_eq!(settings.wallpaper.fps, 15);
+        assert!(!settings.wallpaper.pause_on_battery);
+        assert_eq!(settings.wallpaper.saved.len(), 1);
+        for preset in [&settings.wallpaper.active, &settings.wallpaper.saved[0]] {
+            assert_eq!(preset.id, "arcane");
+            assert_eq!((preset.scene.as_str(), preset.variant.as_str(), preset.lighting.as_str(), preset.brightness), ("lakeside", "original", "original", 1.0));
+            assert_eq!((preset.name.as_str(), preset.season.as_str(), preset.speed, preset.density, preset.glow), ("My autumn", "autumn", 0.9, 1.3, 0.4));
+        }
+        assert!(settings.wallpaper.validate().is_ok());
+        let (again, changed) = Settings::parse(&serde_json::to_string(&settings).unwrap());
+        assert!(!changed);
+        assert_eq!(again.wallpaper, settings.wallpaper);
+    }
+
+    #[test]
+    fn legacy_lighting_migrates_to_scene_variants_without_changing_lake_or_other_fields() {
+        for scene in WALLPAPER_SCENES {
+            for (index, lighting) in WALLPAPER_LIGHTING.iter().enumerate() {
+                let mut preset = serde_json::to_value(WallpaperPreset {
+                    id: "saved-custom".into(), name: "My artwork".into(), scene: (*scene).into(),
+                    lighting: (*lighting).into(), season: "winter".into(), brightness: 1.2,
+                    speed: 0.9, density: 1.3, glow: 0.4, ..WallpaperPreset::default()
+                }).unwrap();
+                preset.as_object_mut().unwrap().remove("variant");
+                let doc = serde_json::json!({
+                    "schema": 7, "theme": "system", "language": "vi", "taskbarMode": "native",
+                    "wallpaper": { "enabled": true, "active": preset.clone(), "saved": [preset.clone()], "fps": 15, "pauseOnBattery": false },
+                });
+                let (settings, changed) = Settings::parse(&doc.to_string());
+                assert!(changed, "missing variants are persisted once without a schema bump");
+                assert_eq!((settings.theme.as_str(), settings.language.as_str(), settings.taskbar_mode.as_str()), ("system", "vi", "native"));
+                assert_eq!((settings.wallpaper.enabled, settings.wallpaper.fps, settings.wallpaper.pause_on_battery), (true, 15, false));
+                preset["variant"] = serde_json::json!(wallpaper_variants(scene).get(index).copied().unwrap_or("original"));
+                assert_eq!(serde_json::to_value(&settings.wallpaper.active).unwrap(), preset);
+                assert_eq!(serde_json::to_value(&settings.wallpaper.saved[0]).unwrap(), preset);
+                assert!(settings.wallpaper.validate().is_ok());
+                let (_, changed) = Settings::parse(&serde_json::to_string(&settings).unwrap());
+                assert!(!changed);
+            }
+        }
+    }
+
+    #[test]
+    fn missing_variant_does_not_deserialize_to_an_invalid_lake_variant_for_other_scenes() {
+        for scene in WALLPAPER_SCENES {
+            let mut preset: WallpaperPreset = serde_json::from_value(serde_json::json!({ "scene": scene })).unwrap();
+            assert!(preset.variant.is_empty(), "the per-field serde default must not inherit lake original");
+            preset.normalize();
+            assert_eq!(preset.variant, default_wallpaper_variant(scene));
+            assert!(preset.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn partially_upgraded_wallpaper_presets_default_only_missing_fields() {
+        let preset = WallpaperPreset {
+            scene: "torii".into(), lighting: "dusk".into(), brightness: 1.2, ..WallpaperPreset::default()
+        };
+        let defaults = serde_json::to_value(WallpaperPreset::default()).unwrap();
+        for field in ["scene", "lighting", "brightness"] {
+            let mut document = serde_json::to_value(&preset).unwrap();
+            document.as_object_mut().unwrap().remove(field);
+            let restored: WallpaperPreset = serde_json::from_value(document.clone()).unwrap();
+            document[field] = defaults[field].clone();
+            assert_eq!(serde_json::to_value(restored).unwrap(), document, "missing {field}");
+        }
+    }
+
+    #[test]
+    fn wallpaper_normalization_repairs_scene_lighting_and_brightness_for_active_and_saved() {
+        for (brightness, expected) in [(0.1, 0.5), (2.0, 1.5), (f64::NAN, 1.0), (f64::INFINITY, 1.0), (f64::NEG_INFINITY, 1.0)] {
+            let preset = WallpaperPreset {
+                id: "samurai".into(), scene: "unlisted".into(), lighting: "unlisted".into(), brightness,
+                season: "autumn".into(), speed: 0.9, ..WallpaperPreset::default()
+            };
+            let mut config = WallpaperConfig { active: preset.clone(), saved: vec![preset], ..WallpaperConfig::default() };
+            config.normalize();
+            assert!(config.validate().is_ok());
+            for preset in [&config.active, &config.saved[0]] {
+                assert_eq!((preset.scene.as_str(), preset.lighting.as_str(), preset.brightness), ("lakeside", "original", expected));
+                assert_eq!((preset.id.as_str(), preset.season.as_str(), preset.speed), ("samurai", "autumn", 0.9));
+            }
+        }
+    }
+
+    #[test]
+    fn every_wallpaper_scene_variant_and_legacy_lighting_round_trips_with_bounded_brightness() {
+        let mut settings = Settings::default();
+        for scene in WALLPAPER_SCENES {
+            for variant in wallpaper_variants(scene) {
+                for lighting in WALLPAPER_LIGHTING {
+                    for brightness in [0.5, 1.0, 1.5] {
+                        let preset = WallpaperPreset {
+                            id: "saved-custom".into(), scene: (*scene).into(), variant: (*variant).into(), lighting: (*lighting).into(), brightness,
+                            season: "winter".into(), speed: 1.1, density: 1.2, glow: 0.8, ..WallpaperPreset::default()
+                        };
+                        settings.wallpaper.active = preset.clone();
+                        settings.wallpaper.saved = vec![preset];
+                        assert!(settings.wallpaper.validate().is_ok());
+                        let (again, changed) = Settings::parse(&serde_json::to_string(&settings).unwrap());
+                        assert!(!changed);
+                        assert_eq!(again.wallpaper, settings.wallpaper, "scene={scene}, variant={variant}, lighting={lighting}, brightness={brightness}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wallpaper_validation_rejects_cross_scene_variants_and_non_parameter_inputs() {
+        for scene in WALLPAPER_SCENES {
+            for other_scene in WALLPAPER_SCENES {
+                for variant in wallpaper_variants(other_scene) {
+                    let preset = WallpaperPreset { scene: (*scene).into(), variant: (*variant).into(), ..WallpaperPreset::default() };
+                    assert_eq!(preset.validate().is_ok(), scene == other_scene, "scene={scene}, variant={variant}");
+                    let config = WallpaperConfig { saved: vec![preset], ..WallpaperConfig::default() };
+                    assert_eq!(config.validate().is_ok(), scene == other_scene, "saved scene/variant pairs are equally strict");
+                }
+            }
+            for variant in ["", "Original", "unknown", "../../torii", "https://invalid.example/clip", "javascript:alert(1)"] {
+                let preset = WallpaperPreset { scene: (*scene).into(), variant: variant.into(), ..WallpaperPreset::default() };
+                assert!(preset.validate().is_err());
+            }
+            let document = serde_json::json!({ "scene": scene, "variant": null });
+            assert!(serde_json::from_value::<WallpaperPreset>(document).is_err(), "live commands do not repair null variants");
+        }
+    }
+
+    #[test]
+    fn malformed_stored_variants_repair_only_the_variant_in_active_and_saved_presets() {
+        for scene in WALLPAPER_SCENES {
+            for variant in [serde_json::Value::Null, serde_json::json!(42), serde_json::json!({"path":"video"}),
+                serde_json::json!("unknown"), serde_json::json!("../../torii"), serde_json::json!(""),
+                serde_json::json!(if *scene == "lakeside" { "honey-linen" } else { "original" })] {
+                let mut preset = serde_json::to_value(WallpaperPreset {
+                    id: "custom".into(), name: "My preset".into(), scene: (*scene).into(),
+                    lighting: "night".into(), brightness: 1.2, season: "autumn".into(),
+                    speed: 0.9, density: 1.3, glow: 0.4, ..WallpaperPreset::default()
+                }).unwrap();
+                preset["variant"] = variant;
+                let doc = serde_json::json!({
+                    "schema": 7, "theme": "midnight", "taskbarMode": "native", "language": "vi",
+                    "wallpaper": { "enabled": true, "active": preset.clone(), "saved": [preset.clone()], "fps": 30, "pauseOnBattery": false },
+                });
+                let (settings, changed) = Settings::parse(&doc.to_string());
+                assert!(changed);
+                assert_eq!((settings.theme.as_str(), settings.taskbar_mode.as_str(), settings.language.as_str()), ("midnight", "native", "vi"));
+                assert_eq!((settings.wallpaper.enabled, settings.wallpaper.fps, settings.wallpaper.pause_on_battery), (true, 30, false));
+                preset["variant"] = serde_json::json!(default_wallpaper_variant(scene));
+                assert_eq!(serde_json::to_value(&settings.wallpaper.active).unwrap(), preset);
+                assert_eq!(serde_json::to_value(&settings.wallpaper.saved[0]).unwrap(), preset);
+                assert!(settings.wallpaper.validate().is_ok());
+                let (_, changed) = Settings::parse(&serde_json::to_string(&settings).unwrap());
+                assert!(!changed);
+            }
+        }
     }
 
     #[test]
@@ -505,6 +749,28 @@ mod tests {
         config.active.season = "video".into();
         assert!(config.validate().is_err());
         config = WallpaperConfig::default();
+        for scene in ["", "Lakeside", "video", "../../torii", "https://invalid.example/clip"] {
+            config.active.scene = scene.into();
+            assert!(config.validate().is_err());
+        }
+        config = WallpaperConfig::default();
+        for lighting in ["", "Day", "sunrise", "auto"] {
+            config.active.lighting = lighting.into();
+            assert!(config.validate().is_err());
+        }
+        config = WallpaperConfig::default();
+        for brightness in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.49, 1.51] {
+            config.active.brightness = brightness;
+            assert!(config.validate().is_err());
+        }
+        config.active.brightness = 1.0;
+        config.saved.push(WallpaperPreset { scene: "unknown".into(), ..WallpaperPreset::default() });
+        assert!(config.validate().is_err(), "saved scenes use the same allowlist as the active preset");
+        config.saved[0] = WallpaperPreset { lighting: "unknown".into(), ..WallpaperPreset::default() };
+        assert!(config.validate().is_err());
+        config.saved[0] = WallpaperPreset { brightness: 1.51, ..WallpaperPreset::default() };
+        assert!(config.validate().is_err());
+        config.saved.clear();
         for speed in [f64::NAN, f64::INFINITY, 0.24, 1.51] {
             config.active.speed = speed;
             assert!(config.validate().is_err());
@@ -544,7 +810,10 @@ mod tests {
     fn stored_wallpaper_is_repaired_without_resetting_existing_settings() {
         let mut doc = serde_json::to_value(Settings { theme: "midnight".into(), taskbar_mode: "native".into(), ..Settings::default() }).unwrap();
         doc["wallpaper"] = serde_json::json!({
-            "enabled": true, "active": { "id": "", "name": "x".repeat(90), "season": "javascript", "speed": -1.0, "density": 20.0, "glow": 2.0 },
+            "enabled": true, "active": {
+                "id": "", "name": "x".repeat(90), "scene": "../../video", "lighting": "sunrise", "brightness": 2.0,
+                "season": "javascript", "speed": -1.0, "density": 20.0, "glow": 2.0,
+            },
             "fps": 240, "saved": vec![WallpaperPreset::default(); 40], "pauseOnBattery": false,
         });
         let (settings, changed) = Settings::parse(&doc.to_string());
@@ -553,6 +822,7 @@ mod tests {
         assert_eq!((settings.wallpaper.active.speed, settings.wallpaper.active.density, settings.wallpaper.active.glow), (0.25, 1.5, 1.0));
         assert_eq!(settings.wallpaper.active.name.len(), 60);
         assert_eq!(settings.wallpaper.active.season, "summer");
+        assert_eq!((settings.wallpaper.active.scene.as_str(), settings.wallpaper.active.lighting.as_str(), settings.wallpaper.active.brightness), ("lakeside", "original", 1.5));
         assert_eq!((settings.wallpaper.fps, settings.wallpaper.saved.len()), (24, 24));
         assert!(settings.wallpaper.validate().is_ok());
         assert!(!settings.wallpaper.pause_on_battery);

@@ -209,13 +209,14 @@ function CardFlow(props: { anchor: RefObject<HTMLElement | null>; card: RefObjec
     const hidden: Keyframe = { opacity: 0, transform: `translateY(${dy}px) scale(0.97)` };
     const shown: Keyframe = { opacity: 1, transform: "none" };
     const duration = closing ? CLOSE_MS : OPEN_MS;
+    // Keep the finished opening effect until close; canceling it can recompose the glass.
     const anim = cardEl.animate(closing ? [shown, hidden] : [hidden, shown], {
       duration,
       easing: closing ? "cubic-bezier(0.4, 0, 1, 1)" : "cubic-bezier(0.2, 0, 0, 1)",
-      fill: closing ? "forwards" : "backwards",
+      fill: "both",
     });
     // A timer, not `finished`: a paused or replaced animation must never leave the card stuck.
-    const timer = window.setTimeout(() => onDone.current(), duration + 20);
+    const timer = closing ? window.setTimeout(() => onDone.current(), duration + 20) : 0;
     return () => {
       window.clearTimeout(timer);
       anim.cancel();
@@ -353,7 +354,7 @@ export function Popover(props: {
           anchor={anchor}
           card={ref}
           closing={flow === "out"}
-          onDone={() => (flow === "out" ? setMounted(false) : setFlow(null))}
+          onDone={() => { if (flow === "out") setMounted(false); }}
         />
       )}
     </>,
