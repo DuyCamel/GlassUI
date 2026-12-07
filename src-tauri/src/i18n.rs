@@ -52,9 +52,9 @@ const TABLE: [[&str; 8]; 14] = [
         "Restaurer la barre des tâches",
         "Restaurer la barre des tâches et quitter",
         "Ajouter des widgets",
-        "Paramètres WinGlass",
+        "Paramètres GlassUI",
         "Barre des tâches Windows restaurée",
-        "Ctrl + Alt + Maj + R · WinGlass reste ouvert",
+        "Ctrl + Alt + Maj + R · GlassUI reste ouvert",
     ],
     // en
     [
@@ -63,9 +63,9 @@ const TABLE: [[&str; 8]; 14] = [
         "Restore Windows Taskbar",
         "Restore Windows Taskbar & Quit",
         "Add Widgets",
-        "WinGlass Settings",
+        "GlassUI Settings",
         "Windows taskbar restored",
-        "Ctrl + Alt + Shift + R · WinGlass keeps running",
+        "Ctrl + Alt + Shift + R · GlassUI keeps running",
     ],
     // es
     [
@@ -74,9 +74,9 @@ const TABLE: [[&str; 8]; 14] = [
         "Restaurar la barra de tareas",
         "Restaurar la barra de tareas y salir",
         "Añadir widgets",
-        "Configuración de WinGlass",
+        "Configuración de GlassUI",
         "Barra de tareas de Windows restaurada",
-        "Ctrl + Alt + Mayús + R · WinGlass sigue abierto",
+        "Ctrl + Alt + Mayús + R · GlassUI sigue abierto",
     ],
     // de
     [
@@ -85,9 +85,9 @@ const TABLE: [[&str; 8]; 14] = [
         "Taskleiste wiederherstellen",
         "Taskleiste wiederherstellen und beenden",
         "Widgets hinzufügen",
-        "WinGlass-Einstellungen",
+        "GlassUI-Einstellungen",
         "Windows-Taskleiste wiederhergestellt",
-        "Strg + Alt + Umschalt + R · WinGlass läuft weiter",
+        "Strg + Alt + Umschalt + R · GlassUI läuft weiter",
     ],
     // tr
     [
@@ -96,9 +96,9 @@ const TABLE: [[&str; 8]; 14] = [
         "Görev çubuğunu geri yükle",
         "Görev çubuğunu geri yükle ve çık",
         "Widget ekle",
-        "WinGlass Ayarları",
+        "GlassUI Ayarları",
         "Windows görev çubuğu geri yüklendi",
-        "Ctrl + Alt + Shift + R · WinGlass çalışmaya devam ediyor",
+        "Ctrl + Alt + Shift + R · GlassUI çalışmaya devam ediyor",
     ],
     // ar
     [
@@ -107,9 +107,9 @@ const TABLE: [[&str; 8]; 14] = [
         "استعادة شريط المهام",
         "استعادة شريط المهام والخروج",
         "إضافة أدوات",
-        "إعدادات WinGlass",
+        "إعدادات GlassUI",
         "تمت استعادة شريط مهام Windows",
-        "Ctrl + Alt + Shift + R · يبقى WinGlass قيد التشغيل",
+        "Ctrl + Alt + Shift + R · يبقى GlassUI قيد التشغيل",
     ],
     // ja
     [
@@ -118,9 +118,9 @@ const TABLE: [[&str; 8]; 14] = [
         "タスクバーを元に戻す",
         "タスクバーを元に戻して終了",
         "ウィジェットを追加",
-        "WinGlass の設定",
+        "GlassUI の設定",
         "Windows のタスクバーを元に戻しました",
-        "Ctrl + Alt + Shift + R · WinGlass は動作を続けます",
+        "Ctrl + Alt + Shift + R · GlassUI は動作を続けます",
     ],
     // pt (Brasil)
     [
@@ -129,9 +129,9 @@ const TABLE: [[&str; 8]; 14] = [
         "Restaurar a barra de tarefas",
         "Restaurar a barra de tarefas e sair",
         "Adicionar widgets",
-        "Configurações do WinGlass",
+        "Configurações do GlassUI",
         "Barra de tarefas do Windows restaurada",
-        "Ctrl + Alt + Shift + R · O WinGlass continua aberto",
+        "Ctrl + Alt + Shift + R · O GlassUI continua aberto",
     ],
     // it
     [
@@ -140,9 +140,9 @@ const TABLE: [[&str; 8]; 14] = [
         "Ripristina la barra delle applicazioni",
         "Ripristina la barra delle applicazioni ed esci",
         "Aggiungi widget",
-        "Impostazioni di WinGlass",
+        "Impostazioni di GlassUI",
         "Barra delle applicazioni ripristinata",
-        "Ctrl + Alt + Maiusc + R · WinGlass resta aperto",
+        "Ctrl + Alt + Maiusc + R · GlassUI resta aperto",
     ],
     // ru
     [
@@ -151,9 +151,9 @@ const TABLE: [[&str; 8]; 14] = [
         "Восстановить панель задач",
         "Восстановить панель задач и выйти",
         "Добавить виджеты",
-        "Параметры WinGlass",
+        "Параметры GlassUI",
         "Панель задач Windows восстановлена",
-        "Ctrl + Alt + Shift + R · WinGlass продолжает работать",
+        "Ctrl + Alt + Shift + R · GlassUI продолжает работать",
     ],
     // ko
     [
@@ -162,9 +162,9 @@ const TABLE: [[&str; 8]; 14] = [
         "작업 표시줄 복원",
         "작업 표시줄 복원 후 종료",
         "위젯 추가",
-        "WinGlass 설정",
+        "GlassUI 설정",
         "Windows 작업 표시줄이 복원되었습니다",
-        "Ctrl + Alt + Shift + R · WinGlass는 계속 실행됩니다",
+        "Ctrl + Alt + Shift + R · GlassUI는 계속 실행됩니다",
     ],
     // zh (简体)
     [
@@ -173,9 +173,9 @@ const TABLE: [[&str; 8]; 14] = [
         "还原任务栏",
         "还原任务栏并退出",
         "添加小组件",
-        "WinGlass 设置",
+        "GlassUI 设置",
         "已还原 Windows 任务栏",
-        "Ctrl + Alt + Shift + R · WinGlass 仍在运行",
+        "Ctrl + Alt + Shift + R · GlassUI 仍在运行",
     ],
     // nl
     [
@@ -184,9 +184,9 @@ const TABLE: [[&str; 8]; 14] = [
         "Taakbalk terugzetten",
         "Taakbalk terugzetten en afsluiten",
         "Widgets toevoegen",
-        "Instellingen van WinGlass",
+        "Instellingen van GlassUI",
         "Windows-taakbalk teruggezet",
-        "Ctrl + Alt + Shift + R · WinGlass blijft actief",
+        "Ctrl + Alt + Shift + R · GlassUI blijft actief",
     ],
     // vi
     [
@@ -195,9 +195,9 @@ const TABLE: [[&str; 8]; 14] = [
         "Khôi phục thanh tác vụ Windows",
         "Khôi phục thanh tác vụ Windows và thoát",
         "Thêm tiện ích",
-        "Cài đặt WinGlass",
+        "Cài đặt GlassUI",
         "Đã khôi phục thanh tác vụ Windows",
-        "Ctrl + Alt + Shift + R · WinGlass vẫn đang chạy",
+        "Ctrl + Alt + Shift + R · GlassUI vẫn đang chạy",
     ],
 ];
 
@@ -240,9 +240,9 @@ mod tests {
             for text in TEXTS {
                 assert!(!tr(lang, text).trim().is_empty(), "{lang:?} {text:?} is empty");
             }
-            // The hotkey hint keeps the shortcut; WinGlass stays a brand name everywhere.
+            // The hotkey hint keeps the shortcut; GlassUI stays a brand name everywhere.
             assert!(tr(lang, Text::ToastTaskbarRestoredSub).contains("R ·"));
-            assert!(tr(lang, Text::SettingsTitle).contains("WinGlass"));
+            assert!(tr(lang, Text::SettingsTitle).contains("GlassUI"));
         }
     }
 

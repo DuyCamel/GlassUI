@@ -1,6 +1,6 @@
 import type { WallpaperScene } from "../types/winglass";
 
-export type ArtworkScene = Exclude<WallpaperScene, "lakeside">;
+export type ArtworkScene = Extract<WallpaperScene, "arcane" | "long-night" | "torii" | "samurai">;
 type View = { x: number; y: number; width: number; height: number };
 type Point = readonly [number, number];
 type Tone = number | CanvasGradient;

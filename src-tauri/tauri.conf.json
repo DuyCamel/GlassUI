@@ -1,6 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "WinGlass",
+  "productName": "GlassUI",
+  "mainBinaryName": "GlassUI",
   "version": "1.2.0",
   "identifier": "com.winglass.app",
   "build": {
@@ -14,7 +15,7 @@
     "windows": [
       {
         "label": "dock",
-        "title": "WinGlass",
+        "title": "GlassUI",
         "url": "index.html?window=dock",
         "width": 1200,
         "height": 540,
@@ -47,7 +48,8 @@
     "targets": ["nsis"],
     "createUpdaterArtifacts": false,
     "copyright": "Copyright (c) 2026 Ayoub-Yone. MIT License.",
-    "homepage": "https://github.com/Ayoub-Yone/WinGlass",
+    "homepage": "https://github.com/DuyCamel/GlassUI",
+    "publisher": "DuyCamel",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

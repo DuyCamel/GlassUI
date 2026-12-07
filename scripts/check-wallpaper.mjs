@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { stat } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { extname } from "node:path";
 
@@ -7,15 +8,19 @@ registerHooks({ resolve(specifier, context, nextResolve) {
   return nextResolve(specifier.startsWith(".") && !extname(specifier) ? `${specifier}.ts` : specifier, context);
 } });
 const { createLandscapeRenderer, landscapeBufferSize, landscapeSourceView } = await import("../src/lib/asciiLandscape.ts");
-const { BUILTIN_WALLPAPERS, DEFAULT_WALLPAPER_PRESET, DEFAULT_WALLPAPER_SETTINGS, MAX_WALLPAPER_FILE_BYTES, WALLPAPER_LIGHTING, WALLPAPER_SCENES, WALLPAPER_SEASONS, normalizeWallpaperSettings, parseWallpaper, wallpaperFile } = await import("../src/lib/wallpaper.ts");
+const { BUILTIN_WALLPAPERS, DEFAULT_WALLPAPER_PRESET, DEFAULT_WALLPAPER_SETTINGS, MAX_WALLPAPER_FILE_BYTES, WALLPAPER_FILE_SUFFIX, WALLPAPER_LIGHTING, WALLPAPER_SCENES, WALLPAPER_SEASONS, isWallpaperFileName, normalizeWallpaperSettings, parseWallpaper, wallpaperFile } = await import("../src/lib/wallpaper.ts");
 const { defaultWallpaperVariant, isWallpaperVariant, wallpaperStyles } = await import("../src/lib/wallpaperStyles.ts");
 
 assert.equal(DEFAULT_WALLPAPER_SETTINGS.enabled, false);
+assert.equal(WALLPAPER_FILE_SUFFIX, ".glassui-wallpaper.json");
+assert.ok(isWallpaperFileName(`Meadow${WALLPAPER_FILE_SUFFIX}`));
+assert.ok(isWallpaperFileName("Meadow.WINGLASS-WALLPAPER.JSON"));
+assert.ok(!isWallpaperFileName("Meadow.glassui-wallpaper.json.mp4"));
 assert.equal(DEFAULT_WALLPAPER_SETTINGS.pauseOnBattery, true);
-assert.deepEqual(WALLPAPER_SCENES, ["lakeside", "arcane", "long-night", "torii", "samurai"]);
+assert.deepEqual(WALLPAPER_SCENES, ["lakeside", "arcane", "long-night", "torii", "samurai", "cherry-falls", "moon-meadow"]);
 assert.deepEqual(WALLPAPER_LIGHTING, ["original", "day", "dusk", "night"]);
 assert.deepEqual(BUILTIN_WALLPAPERS.map((p) => p.scene), WALLPAPER_SCENES);
-assert.equal(new Set(BUILTIN_WALLPAPERS.map((p) => p.id)).size, 5);
+assert.equal(new Set(BUILTIN_WALLPAPERS.map((p) => p.id)).size, 7);
 assert.deepEqual(DEFAULT_WALLPAPER_SETTINGS.active, DEFAULT_WALLPAPER_PRESET);
 assert.equal(DEFAULT_WALLPAPER_PRESET.scene, "lakeside");
 assert.equal(DEFAULT_WALLPAPER_PRESET.speed, 0.7);
@@ -25,8 +30,17 @@ for (const builtin of BUILTIN_WALLPAPERS) {
   assert.equal(builtin.glow, builtin.scene === "lakeside" ? 0.65 : 0.25);
   const variants = builtin.scene === "lakeside" ? ["original"] : wallpaperStyles(builtin.scene).map((style) => style.id);
   assert.equal(variants.length, builtin.scene === "lakeside" ? 1 : 4);
+  const illustrated = builtin.scene === "cherry-falls" || builtin.scene === "moon-meadow";
+  if (illustrated) {
+    const source = await stat(new URL(`../public/wallpapers/${builtin.scene}-art.webp`, import.meta.url));
+    assert.ok(source.size > 0 && source.size < 350 * 1024);
+  }
   for (const variant of variants) {
     assert.equal(isWallpaperVariant(builtin.scene, variant), true);
+    if (illustrated) {
+      const preview = await stat(new URL(`../public/wallpapers/${builtin.scene}-${variant}.webp`, import.meta.url));
+      assert.ok(preview.size > 0 && preview.size < 100 * 1024);
+    }
     for (const brightness of [0.5, 1, 1.5]) {
       const preset = { ...builtin, variant, brightness };
       const exported = wallpaperFile(preset);
@@ -182,7 +196,7 @@ const gpu = new Proxy({
   isContextLost: () => false, getError: () => 0,
 }, { get: (target, key) => key in target ? target[key] : /^[A-Z0-9_]+$/.test(key) ? key : noop });
 const previousDocument = globalThis.document;
-const surfaces = [], videos = [];
+const surfaces = [], videos = [], illustrations = [];
 globalThis.document = { createElement: (tag) => {
   if (tag === "video") {
     const video = Object.assign(new EventTarget(), {
@@ -193,6 +207,11 @@ globalThis.document = { createElement: (tag) => {
       removeAttribute(name) { delete this[name]; },
     });
     videos.push(video); return video;
+  }
+  if (tag === "img") {
+    const image = { width: 1280, height: 720, decode: () => Promise.resolve(), removeAttribute(name) { delete this[name]; } };
+    illustrations.push(image);
+    return image;
   }
   const canvas = { width: 300, height: 150, getContext: () => context2D() };
   surfaces.push(canvas);
@@ -237,7 +256,8 @@ try {
   renderer.dispose(); renderer.dispose();
   assert.deepEqual(deleted.sort(), ["program", "shader", "shader", "texture", "texture", "texture", "vao"]);
 
-  for (const artwork of BUILTIN_WALLPAPERS.filter((preset) => preset.scene !== "lakeside")) {
+  const videoPresets = BUILTIN_WALLPAPERS.filter(({ scene }) => ["arcane", "long-night", "torii", "samurai"].includes(scene));
+  for (const artwork of videoPresets) {
     const sourceStart = uploads.length, frameStart = frameUploads.length;
     const rendered = createLandscapeRenderer(canvas, artwork, { quality: "desktop" });
     await rendered.ready;
@@ -260,7 +280,7 @@ try {
     assert.equal(frameUploads.length, frameStart);
     video.currentTime = 2; rendered.draw(2);
     assert.equal(frameUploads.length, frameStart + 1);
-    assert.equal(frameUploads.at(-1), video, "upload actual source video frames, not invented geometry");
+    assert.equal(frameUploads.at(-1), video, "upload the current decoded frame");
     rendered.setPlaying(true); assert.equal(video.paused, false);
     rendered.setPlaying(false); assert.equal(video.paused, true);
     const before = video.currentTime;
@@ -275,11 +295,31 @@ try {
     rendered.dispose(); rendered.dispose();
     assert.equal(video.src, undefined); assert.equal(video.paused, true);
   }
-  assert.equal(frameUploads.length, 4);
-  assert.equal(deleted.length, 35, "all five renderers release their GPU resources");
+  for (const scene of ["cherry-falls", "moon-meadow"]) {
+    const preset = BUILTIN_WALLPAPERS.find((item) => item.scene === scene);
+    const sourceStart = uploads.length, videoStart = videos.length;
+    const illustrated = createLandscapeRenderer(canvas, preset, { quality: "desktop" });
+    await illustrated.ready;
+    assert.equal(illustrations.at(-1).src, `/wallpapers/${scene}-art.webp`);
+    assert.equal(videos.length, videoStart, "illustrated scenes do not open a video decoder");
+    assert.equal(uploads.length, sourceStart + 3);
+    assert.deepEqual(uploads.at(-1), { width: 1280, height: 720 });
+    illustrated.resize(3840, 2160); illustrated.draw(0);
+    assert.deepEqual([canvas.width, canvas.height], [1920, 1080]);
+    assert.equal(uniforms.get("uArtwork"), scene === "cherry-falls" ? 5 : 6);
+    illustrated.setPreset({ ...preset, speed: 1.25 });
+    illustrated.draw(2);
+    assert.equal(uniforms.get("uSettings")[0], 2.5, "movement follows the preset speed");
+    illustrated.resize(2160, 3840); illustrated.draw(2);
+    assert.deepEqual([canvas.width, canvas.height], [1080, 1920]);
+    assert.equal(uploads.length, sourceStart + 3, "animation, settings, and resize reuse the illustration texture");
+    illustrated.dispose();
+  }
+  assert.equal(frameUploads.length, videoPresets.length);
+  assert.equal(deleted.length, BUILTIN_WALLPAPERS.length * 7, "all renderers release their GPU resources");
   assert.ok(surfaces.every((surface) => surface === sharedAtlas || (surface.width === 1 && surface.height === 1)), "release all temporary backing stores");
 } finally {
   if (previousDocument === undefined) delete globalThis.document;
   else globalThis.document = previousDocument;
 }
-console.log("wallpaper: ok (four original video scenes, sixteen palettes, preserved lake, v1/v2 presets, frame upload lifetime, source/GPU budgets)");
+console.log("wallpaper: ok (bundled scenes and palettes, v1/v2 presets, frame upload lifetime, source/GPU budgets)");

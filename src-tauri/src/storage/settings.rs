@@ -165,7 +165,7 @@ impl Default for PrayerConfig {
     }
 }
 
-const WALLPAPER_SCENES: &[&str] = &["lakeside", "arcane", "long-night", "torii", "samurai"];
+const WALLPAPER_SCENES: &[&str] = &["lakeside", "arcane", "long-night", "torii", "samurai", "cherry-falls", "moon-meadow"];
 const WALLPAPER_LIGHTING: &[&str] = &["original", "day", "dusk", "night"];
 const WALLPAPER_SEASONS: &[&str] = &["spring", "summer", "autumn", "winter", "night"];
 
@@ -175,6 +175,8 @@ fn wallpaper_variants(scene: &str) -> &'static [&'static str] {
         "long-night" => &["honey-linen", "rose-ink", "petrol-copper", "lavender-paper"],
         "torii" => &["vermilion-jade", "sakura-ink", "malachite-mist", "indigo-brass"],
         "samurai" => &["glacier-steel", "ember-tide", "jade-storm", "orchid-silver"],
+        "cherry-falls" => &["rose-cascade", "frost-cascade", "amber-cascade", "mist-cascade"],
+        "moon-meadow" => &["cobalt-moon", "emerald-meadow", "lavender-moon", "golden-meadow"],
         _ => &["original"],
     }
 }

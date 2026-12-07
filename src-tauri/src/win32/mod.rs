@@ -111,18 +111,18 @@ pub fn arm_exit_watchdog() {
     });
 }
 
-/// Add/remove winglass from `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+/// Set the startup entry that the GlassUI installer removes on uninstall.
 pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
-    let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-    let value_name = wide("winglass");
+    let subkey = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let name = w!("GlassUI");
     unsafe {
         if enabled {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let command = wide(&format!("\"{}\"", exe.display()));
             let err = RegSetKeyValueW(
                 HKEY_CURRENT_USER,
-                windows::core::PCWSTR(subkey.as_ptr()),
-                windows::core::PCWSTR(value_name.as_ptr()),
+                subkey,
+                name,
                 REG_SZ.0,
                 Some(command.as_ptr() as *const core::ffi::c_void),
                 (command.len() * 2) as u32,
@@ -130,12 +130,12 @@ pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
             if err.is_err() {
                 return Err(format!("RegSetKeyValueW failed: {err:?}"));
             }
-        } else {
-            let err = RegDeleteKeyValueW(
-                HKEY_CURRENT_USER,
-                windows::core::PCWSTR(subkey.as_ptr()),
-                windows::core::PCWSTR(value_name.as_ptr()),
-            );
+        }
+        // Remove the old entry only after the rebranded executable is registered.
+        let names = [w!("winglass"), name];
+        let remove = if enabled { &names[..1] } else { &names[..] };
+        for &entry in remove {
+            let err = RegDeleteKeyValueW(HKEY_CURRENT_USER, subkey, entry);
             if err.is_err() && err != ERROR_FILE_NOT_FOUND {
                 return Err(format!("RegDeleteKeyValueW failed: {err:?}"));
             }

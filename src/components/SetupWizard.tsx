@@ -84,7 +84,7 @@ function Wizard({ s, onLanguage }: { s: Settings; onLanguage: (id: Language) => 
         <header data-tauri-drag-region className="flex items-center gap-2">
           <img src="/favicon.svg" alt="" width={24} height={24} className="rounded-[7px]" draggable={false} />
           <span data-tauri-drag-region className="flex-1 text-[14px] font-bold tracking-tight">
-            WinGlass
+            GlassUI
           </span>
           <span className="text-[11.5px] font-semibold tabular-nums lb-muted">
             {step + 1} / {STEPS}

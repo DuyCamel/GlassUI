@@ -1,6 +1,7 @@
 // Typed wrappers around every Tauri command and cross-window event.
 
 import { invoke } from "@tauri-apps/api/core";
+import type { AcademicAgent, AcademicRegistrationCache, AcademicStatus, StudyChatStatus, StudyContext } from "./academic";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   UsbDrive,
@@ -60,6 +61,15 @@ export const ipc = {
   geocodeCity: (query: string, language: string) => invoke<GeoPlace[]>("geocode_city", { query, language }),
   searchMawaqitMosques: (query: string) => invoke<Mosque[]>("search_mawaqit_mosques", { query }),
   notifyNative: (title: string, body: string) => invoke<void>("notify_native", { title, body }),
+  academicStatus: () => invoke<AcademicStatus>("academic_status"),
+  loginAcademic: (studentId: string, password: string, folder: string | null) => invoke<void>("login_academic", { studentId, password, folder }),
+  logoutAcademic: () => invoke<void>("logout_academic"),
+  refreshAcademic: () => invoke<void>("refresh_academic"),
+  academicRegistration: () => invoke<AcademicRegistrationCache>("academic_registration"),
+  academicChatAgents: () => invoke<AcademicAgent[]>("academic_chat_agents"),
+  academicChatStatus: () => invoke<StudyChatStatus>("academic_chat_status"),
+  academicChat: (provider: AcademicAgent, context: StudyContext, question: string) =>
+    invoke<void>("academic_chat", { provider, context, question }),
   addLocalEvent: (title: string, start: string, end: string) => invoke<void>("add_local_event", { title, start, end }),
   deleteLocalEvent: (uid: string) => invoke<void>("delete_local_event", { uid }),
   /** `rects` in CSS px; `cssWidth` = window.innerWidth (the backend derives the real scale from it). */
@@ -119,6 +129,7 @@ export const ipc = {
   unpinApp: (target: string) => invoke<void>("unpin_app", { target }),
   openTarget: (target: string) => invoke<void>("open_target", { target }),
   searchInstalledApps: (query: string) => invoke<AppHit[]>("search_installed_apps", { query }),
+  listInstalledApps: () => invoke<AppHit[]>("list_installed_apps"),
 
   audioState: () => invoke<AudioState>("audio_state"),
   audioSetVolume: (volume: number) => invoke<AudioState>("audio_set_volume", { volume: Math.round(Math.min(100, Math.max(0, volume))) }),
@@ -234,6 +245,8 @@ export interface AppEvents {
   "dock:autohide-extra": { label: string; hidden: boolean };
   "layout:changed": { source: string; layout: LayoutItem[] };
   "provider:update": ProviderResult;
+  "academic:changed": null;
+  "academic:chat-changed": null;
   "telemetry:sample": TelemetrySample;
   "media:state": MediaState;
   "clipboard:changed": ClipItem[];

@@ -23,7 +23,7 @@ function sampleClips(t: Translate): ClipItem[] {
     pinned,
     at: now - minutesAgo * 60_000,
   });
-  return [text(1, t("clipboard.sample"), 2), text(2, "npm run tauri dev", 14), text(3, "https://github.com/Ayoub-Yone/WinGlass", 60, true)];
+  return [text(1, t("clipboard.sample"), 2), text(2, "npm run tauri dev", 14), text(3, "https://github.com/DuyCamel/GlassUI", 60, true)];
 }
 
 /** Live list: first call starts the backend listener, then `clipboard:changed` keeps it current. */

@@ -113,13 +113,15 @@ export interface ProviderSettings {
   pollMinutes: number;
 }
 
-export type WallpaperScene = "lakeside" | "arcane" | "long-night" | "torii" | "samurai";
+export type WallpaperScene = "lakeside" | "arcane" | "long-night" | "torii" | "samurai" | "cherry-falls" | "moon-meadow";
 export type WallpaperVariant =
   | "original"
   | "obsidian-gold" | "amethyst-sigil" | "viridian-bone" | "crimson-relic"
   | "honey-linen" | "rose-ink" | "petrol-copper" | "lavender-paper"
   | "vermilion-jade" | "sakura-ink" | "malachite-mist" | "indigo-brass"
-  | "glacier-steel" | "ember-tide" | "jade-storm" | "orchid-silver";
+  | "glacier-steel" | "ember-tide" | "jade-storm" | "orchid-silver"
+  | "rose-cascade" | "frost-cascade" | "amber-cascade" | "mist-cascade"
+  | "cobalt-moon" | "emerald-meadow" | "lavender-moon" | "golden-meadow";
 export type WallpaperLighting = "original" | "day" | "dusk" | "night";
 export type WallpaperSeason = "spring" | "summer" | "autumn" | "winter" | "night";
 

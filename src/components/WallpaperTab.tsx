@@ -4,7 +4,7 @@ import { Battery, Check, Download, Image, Leaf, LoaderCircle, Pause, Play, Rotat
 import { getHub, setHub, useHub } from "../engine/DataHub";
 import { useI18n, type TranslationKey } from "../i18n";
 import { errorMessage, ipc } from "../lib/ipc";
-import { BUILTIN_WALLPAPERS, MAX_WALLPAPER_FILE_BYTES, MAX_WALLPAPER_PRESETS, WALLPAPER_LIGHTING, WALLPAPER_SEASONS, normalizeWallpaperSettings, parseWallpaper, wallpaperFile } from "../lib/wallpaper";
+import { BUILTIN_WALLPAPERS, MAX_WALLPAPER_FILE_BYTES, MAX_WALLPAPER_PRESETS, WALLPAPER_FILE_SUFFIX, WALLPAPER_FILE_SUFFIXES, WALLPAPER_LIGHTING, WALLPAPER_SEASONS, isWallpaperFileName, normalizeWallpaperSettings, parseWallpaper, wallpaperFile } from "../lib/wallpaper";
 import { wallpaperStyles } from "../lib/wallpaperStyles";
 import type { Settings, WallpaperLighting, WallpaperPreset, WallpaperScene, WallpaperSeason, WallpaperSettings, WallpaperVariant } from "../types/winglass";
 import { AsciiLandscape } from "./AsciiLandscape";
@@ -163,7 +163,7 @@ export function WallpaperTab({ s }: { s: Settings }) {
 
   const importFile = (file: File) => perform(async () => {
     if (file.size > MAX_WALLPAPER_FILE_BYTES) throw new WallpaperInputError("wallpaper.tooLarge");
-    if (!file.name.toLowerCase().endsWith(".winglass-wallpaper.json")) throw new WallpaperInputError("wallpaper.invalidFile");
+    if (!isWallpaperFileName(file.name)) throw new WallpaperInputError("wallpaper.invalidFile");
     let imported: WallpaperPreset;
     try { imported = parseWallpaper(await file.text()); }
     catch (error) { throw new WallpaperInputError(errorMessage(error) === "size" ? "wallpaper.tooLarge" : "wallpaper.invalidFile"); }
@@ -177,7 +177,7 @@ export function WallpaperTab({ s }: { s: Settings }) {
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `${selectedSaved.name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-").slice(0, 60) || selectedSaved.season}.winglass-wallpaper.json`;
+    link.download = `${selectedSaved.name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-").slice(0, 60) || selectedSaved.season}${WALLPAPER_FILE_SUFFIX}`;
     document.body.append(link);
     try { link.click(); }
     finally { link.remove(); window.setTimeout(() => URL.revokeObjectURL(url), 1000); }
@@ -298,7 +298,7 @@ export function WallpaperTab({ s }: { s: Settings }) {
               <button type="button" className="lgs-btn wp-button lb-focus" data-testid="wallpaper-import" onClick={() => fileRef.current?.click()}><Upload size={13} aria-hidden="true" />{t("wallpaper.import")}</button>
             </div>
             <p className="wp-import-hint" data-setting={t("wallpaper.import")}>{t("wallpaper.importHint")}</p>
-            <input ref={fileRef} type="file" accept=".winglass-wallpaper.json" hidden aria-label={t("wallpaper.import")} onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ""; if (file) void importFile(file); }} />
+            <input ref={fileRef} type="file" accept={WALLPAPER_FILE_SUFFIXES.join(",")} hidden aria-label={t("wallpaper.import")} onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ""; if (file) void importFile(file); }} />
           </section>
         </div>
       </fieldset>

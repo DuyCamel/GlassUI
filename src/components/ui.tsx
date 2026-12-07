@@ -237,9 +237,11 @@ export function Popover(props: {
   children: ReactNode;
   /** Custom surface: no default menu background / padding (the caller styles it). */
   surface?: CSSProperties;
+  /** Let a flex child scroll while its header and footer remain visible. */
+  scrollInside?: boolean;
   testId?: string;
 }) {
-  const { anchor, open, onClose, width, children, surface, testId } = props;
+  const { anchor, open, onClose, width, children, surface, scrollInside, testId } = props;
   const position = useHub((s) => s.position);
   const ref = useRef<HTMLDivElement | null>(null);
   const [style, setStyle] = useState<CSSProperties>({ visibility: "hidden" });
@@ -271,14 +273,15 @@ export function Popover(props: {
     let placed = "";
     const place = () => {
       const r = el.getBoundingClientRect();
-      const left = clamp(r.left + r.width / 2 - width / 2, 8, window.innerWidth - width - 8);
+      const cardWidth = scrollInside ? Math.min(width, window.innerWidth - 16) : width;
+      const left = clamp(r.left + r.width / 2 - cardWidth / 2, 8, window.innerWidth - cardWidth - 8);
       const side = position === "left" || position === "right" ? position : null;
       const next: CSSProperties = side
-        ? { ...placeBeside(r, width, ref.current?.offsetHeight ?? 0, side), width }
+        ? { ...placeBeside(r, cardWidth, ref.current?.offsetHeight ?? 0, side), width: cardWidth, ...(scrollInside && { maxHeight: window.innerHeight - 16 }) }
         : position === "bottom"
           // Cap to the room left on screen; the card scrolls instead of running off the top / bottom edge.
-          ? { left, bottom: window.innerHeight - r.top + 10, width, maxHeight: r.top - 18, overflowY: "auto" }
-          : { left, top: r.bottom + 10, width, maxHeight: window.innerHeight - r.bottom - 18, overflowY: "auto" };
+          ? { left, bottom: window.innerHeight - r.top + 10, width: cardWidth, maxHeight: r.top - 18, overflowY: "auto" }
+          : { left, top: r.bottom + 10, width: cardWidth, maxHeight: window.innerHeight - r.bottom - 18, overflowY: "auto" };
       // Scrolling inside the card lands here too: re-render only when the card really has to move.
       const key = JSON.stringify(next);
       if (key === placed) return;
@@ -300,7 +303,7 @@ export function Popover(props: {
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
     };
-  }, [open, anchor, width, position, mounted]);
+  }, [open, anchor, width, position, mounted, scrollInside]);
 
   useEffect(() => {
     if (!open) return;
@@ -337,6 +340,7 @@ export function Popover(props: {
         style={{
           ...surface,
           ...style,
+          ...(scrollInside && { display: "flex", flexDirection: "column", overflow: "hidden" }),
           transformOrigin: { bottom: "bottom center", top: "top center", left: "center left", right: "center right" }[position],
           color: "var(--lb-text)",
           pointerEvents: closing ? "none" : undefined,

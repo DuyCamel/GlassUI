@@ -26,7 +26,10 @@ for (const path of [ROOT, SOURCE, dirname(OUTPUT)]) {
 await mkdir(OUTPUT, { recursive: true });
 
 let totalBytes = 0;
-for (const [scene, filename] of Object.entries(SOURCES)) {
+const scenes = process.argv.slice(3);
+for (const scene of scenes.length ? scenes : Object.keys(SOURCES)) {
+  if (!Object.hasOwn(SOURCES, scene)) throw new Error(`Unknown wallpaper scene: ${scene}`);
+  const filename = SOURCES[scene];
   const input = resolve(SOURCE, filename);
   const { stdout } = await run(FFPROBE, [
     "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration", "-of", "json", input,

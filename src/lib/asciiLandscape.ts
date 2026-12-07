@@ -2,7 +2,6 @@ import type { WallpaperLighting, WallpaperPreset, WallpaperSeason } from "../typ
 import { createAsciiClip } from "./asciiClips";
 import { wallpaperStyle } from "./wallpaperStyles";
 
-// The lake retains its painter; video scenes upload only newly decoded frames.
 const SCENE_ASPECT = 16 / 9;
 export type LandscapeQuality = "preview" | "desktop";
 type Size = { width: number; height: number };
@@ -429,6 +428,85 @@ vec3 artworkPalette(float tone) {
   if(v<0.78) return mix(uTone2,uTone3,(v-0.50)/0.28);
   return mix(uTone3,uTone4,(v-0.78)/0.22);
 }
+float veil(float value,float start,float end,float feather) {
+  return smoothstep(start,start+feather,value)*(1.0-smoothstep(end-feather,end,value));
+}
+float waterfallArea(vec2 p) {
+  return veil(p.x+p.y*0.085,0.485,0.776,0.055)*veil(p.y,0.204,0.712,0.065);
+}
+float meadowMoonDistance(vec2 p) {
+  return length((p-vec2(0.619,0.262))*vec2(1.78,1.0));
+}
+float driftingLights(vec2 field,float density,float t) {
+  vec2 tile=floor(field);
+  float seed=hash(tile);
+  vec2 point=0.24+0.52*vec2(hash(tile+9.2),hash(tile+31.7));
+  float shape=1.0-smoothstep(0.065,0.20,length((fract(field)-point)*vec2(1.0,0.85)));
+  float twinkle=sin(t*0.85+seed*29.0);
+  return step(1.0-density,seed)*shape*(0.42+0.58*twinkle*twinkle);
+}
+vec3 illustratedSource(vec2 p) {
+  float t=uSettings.x;
+  if(uArtwork==5) {
+    // Follow the slant of the whitewater and keep its cliff edge anchored.
+    float falls=waterfallArea(p);
+    float pool=smoothstep(0.702,0.755,p.y)*veil(p.x,0.04,0.98,0.14);
+    vec2 offset=vec2(pool*sin(p.y*150.0+t*1.3)*0.005,falls*sin(p.x*120.0+t*0.9)*0.013);
+    vec3 source=texture(uScene,p+offset).rgb;
+    float streak=sin(p.y*122.0-t*6.3+sin(p.x*203.0)*1.7);
+    float reflected=sin(p.y*270.0+t*2.1+sin(p.x*34.0)*1.1);
+    source*=1.0+falls*streak*0.15+pool*reflected*0.16;
+    float fog=veil(p.x,0.28,0.91,0.20)*exp(-pow((p.y-0.682)/0.047,2.0));
+    source+=vec3(0.34,0.55,0.78)*fog*(0.05+0.08*sin(p.x*29.0-t*0.82));
+    vec2 drift=vec2(t*0.013+sin(t*0.42+p.y*7.0)*0.025,t*0.026);
+    float petals=driftingLights((p-drift)*vec2(50.0,30.0),0.13,t*0.7);
+    petals*=veil(p.y,0.10,0.95,0.16)*veil(p.x,0.02,0.74,0.18);
+    return source+vec3(0.73,0.29,0.31)*petals*0.82;
+  }
+  // Keep the moon and horizon fixed while clouds and nearby grass sway.
+  float clouds=veil(p.y,0.08,0.445,0.055)*smoothstep(0.083,0.15,meadowMoonDistance(p));
+  float meadow=smoothstep(0.57,0.93,p.y);
+  float wind=sin(p.x*9.0+p.y*7.0-t*1.17)+0.34*sin(p.x*23.0-t*1.62);
+  vec2 offset=vec2(clouds*sin(t*0.17)*0.024+meadow*wind*0.007,meadow*wind*0.0025);
+  vec3 source=texture(uScene,p+offset).rgb;
+  vec2 drift=vec2(t*0.008+sin(t*0.52+p.y*8.0)*0.014,-t*0.012);
+  float fireflies=driftingLights((p-drift)*vec2(37.0,24.0),0.12,t)*veil(p.y,0.56,0.98,0.12);
+  return source+vec3(0.48,0.68,0.14)*fireflies;
+}
+vec3 renderIllustration(vec2 local,vec2 p,float grain) {
+  vec3 source=illustratedSource(p);
+  float light=clamp(dot(source,vec3(0.2126,0.7152,0.0722)),0.0,1.0);
+  vec3 pigment=mix(uTone1*0.78,uTone2,smoothstep(0.08,0.64,light));
+  float focus;
+  if(uArtwork==5) {
+    float blossom=smoothstep(0.035,0.19,source.r-source.g)*(1.0-smoothstep(0.46,0.60,p.x));
+    float stream=waterfallArea(p)*smoothstep(0.18,0.52,light)*smoothstep(-0.035,0.11,source.b-source.r);
+    float lake=smoothstep(0.70,0.78,p.y)*smoothstep(0.015,0.20,source.b-source.r);
+    pigment=mix(pigment,uSecondary,max(stream,lake*0.42));
+    pigment=mix(pigment,uAccent,blossom);
+    focus=max(blossom,max(stream,lake*0.34));
+  } else {
+    float field=smoothstep(0.53,0.65,p.y);
+    float grass=field*smoothstep(0.014,0.15,source.g-source.r);
+    float daisies=field*smoothstep(0.22,0.56,light)*(1.0-smoothstep(0.085,0.22,source.b-source.r));
+    float moon=(1.0-smoothstep(0.060,0.083,meadowMoonDistance(p)))*smoothstep(0.29,0.62,light);
+    pigment=mix(pigment,uSecondary,grass*0.88);
+    pigment=mix(pigment,uAccent,daisies);
+    pigment=mix(pigment,uTone4,moon);
+    focus=max(moon,max(daisies,grass*0.48));
+  }
+  pigment=mix(pigment,uTone4,smoothstep(0.73,1.0,light)*0.36);
+  float coverage=clamp(light*(0.80+0.50*focus)+(grain-0.64)*0.13,0.0,0.999);
+  float glyph=floor(coverage*14.0);
+  float atlasX=(glyph+local.x)/${GLYPHS.length.toFixed(1)};
+  float ink=texture(uAtlas,vec2(atlasX,local.y*0.5)).a;
+  float halo=texture(uAtlas,vec2(atlasX,0.5+local.y*0.5)).a;
+  float wash=pow(light,1.18)*mix(0.22,0.64,focus);
+  float marks=smoothstep(0.04,0.72,light)*mix(0.24,0.89,focus);
+  // Apply exposure to the light so bright glyphs retain their tint.
+  float exposure=1.0-exp(-1.72*uBrightness*(wash+marks*(ink+halo*uSettings.w*0.16)));
+  return uTone0*0.34+pigment*exposure;
+}
 vec3 renderArtwork(vec2 local,vec2 p) {
   vec3 source=texture(uScene,p).rgb;
   float luminance=dot(source,vec3(0.2126,0.7152,0.0722));
@@ -467,7 +545,8 @@ void main() {
   float glow = uSettings.w;
   float r = hash(cell);
   if(uArtwork!=0) {
-    outColor=vec4(clamp(renderArtwork(local,p),0.0,1.0),1.0);
+    vec3 artwork=uArtwork>=5?renderIllustration(local,p,r):renderArtwork(local,p);
+    outColor=vec4(clamp(artwork,0.0,1.0),1.0);
     return;
   }
   vec2 cellSpan = world(vec2(1.0)/uGrid)-world(vec2(0.0));
@@ -570,6 +649,7 @@ export function createLandscapeRenderer(canvas: HTMLCanvasElement, initial: Wall
   const scene = initial.scene ?? "lakeside";
   const artwork = scene === "lakeside" ? null : scene;
   let clip: ReturnType<typeof createAsciiClip> | null = null;
+  let illustration: HTMLImageElement | null = null;
   const shaders: WebGLShader[] = [];
   const textures: WebGLTexture[] = [];
   let program: WebGLProgram | null = null;
@@ -579,6 +659,8 @@ export function createLandscapeRenderer(canvas: HTMLCanvasElement, initial: Wall
     if (disposed) return;
     disposed = true;
     clip?.dispose();
+    illustration?.removeAttribute("src");
+    illustration = null;
     textures.forEach((texture) => gl.deleteTexture(texture));
     shaders.forEach((shader) => gl.deleteShader(shader));
     if (program) gl.deleteProgram(program);
@@ -622,7 +704,10 @@ export function createLandscapeRenderer(canvas: HTMLCanvasElement, initial: Wall
     const nightLocation = location("uNight");
     const toneLocations = [0, 1, 2, 3, 4].map((index) => location(`uTone${index}`));
     const accentLocation = location("uAccent"), secondaryLocation = location("uSecondary");
-    gl.uniform1i(location("uArtwork"), artwork ? ["arcane", "long-night", "torii", "samurai"].indexOf(artwork) + 1 : 0);
+    const artworkMode = artwork ? ({
+      arcane: 1, "long-night": 2, torii: 3, samurai: 4, "cherry-falls": 5, "moon-meadow": 6,
+    })[artwork] : 0;
+    gl.uniform1i(location("uArtwork"), artworkMode);
     for (const [unit, uniform] of ["uScene", "uMask", "uAtlas"].entries()) {
       const texture = gl.createTexture();
       if (!texture) throw new Error("Cannot allocate wallpaper texture");
@@ -634,14 +719,26 @@ export function createLandscapeRenderer(canvas: HTMLCanvasElement, initial: Wall
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
       gl.uniform1i(location(uniform), unit);
     }
-    const upload = (unit: number, source: HTMLCanvasElement) => {
+    const upload = (unit: number, source: HTMLCanvasElement | HTMLImageElement) => {
       gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, textures[unit]);
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
     };
     upload(2, glyphAtlas());
+    let illustrationReady: Promise<void> | undefined;
     if (artwork) {
-      clip = createAsciiClip(artwork);
+      if (artwork === "cherry-falls" || artwork === "moon-meadow") {
+        const image = document.createElement("img");
+        illustration = image;
+        image.src = `/wallpapers/${artwork}-art.webp`;
+        illustrationReady = image.decode().then(() => {
+          if (disposed) return;
+          upload(0, image);
+        }).finally(() => { illustration = null; });
+        void illustrationReady.catch(() => {});
+      } else {
+        clip = createAsciiClip(artwork);
+      }
       gl.activeTexture(gl.TEXTURE0 + 1); gl.bindTexture(gl.TEXTURE_2D, textures[1]);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
     }
@@ -698,8 +795,8 @@ export function createLandscapeRenderer(canvas: HTMLCanvasElement, initial: Wall
     gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST);
     let firstDraw = true;
     return {
-      ready: clip?.ready ?? Promise.resolve(),
-      get frameRate() { return artwork ? 30 : undefined; },
+      ready: clip?.ready ?? illustrationReady ?? Promise.resolve(),
+      get frameRate() { return clip ? 30 : undefined; },
       setPlaying(playing) { clip?.setPlaying(playing); },
       setPreset,
       setQuality(next) { quality = next === "desktop" ? "desktop" : "preview"; },

@@ -11,7 +11,6 @@ import {
   CalendarDays,
   Check,
   CheckCircle2,
-  Coffee,
   KeyRound,
   LayoutGrid,
   LogIn,
@@ -57,6 +56,8 @@ import { APP_VOLUME_STEPS, moveId, orderApps } from "../lib/dockApps";
 import { CitySearch } from "../widgets/WeatherWidget";
 import { PRAYER_METHODS, PrayerAlertControls, PrayerPlacePicker } from "../widgets/PrayerTimesWidget";
 import type { AccountStatus, AppEntry, AutomationSettings, Capability, Language, ProviderId, Settings, TaskbarMode } from "../types/winglass";
+
+import { AcademicSettings } from "./AcademicSettings";
 
 type Tab = "general" | "appearance" | "wallpaper" | "widgets" | "modules" | "calendar" | "accounts" | "integrations" | "automations" | "advanced";
 
@@ -107,7 +108,6 @@ const SETTING_INDEX: Array<{ tab: Tab; label: TranslationKey; hint?: Translation
   { tab: "general", label: "settings.winKeySearch", hint: "settings.winKeySearchHint" },
   { tab: "widgets", label: "settings.addWidgets", hint: "settings.addWidgetsDesc" },
   { tab: "general", label: "settings.language" },
-  { tab: "general", label: "settings.supportLabel", hint: "settings.supportHint" },
   { tab: "appearance", label: "settings.glassStyle" },
   { tab: "appearance", label: "settings.surface" },
   { tab: "appearance", label: "settings.frost" },
@@ -137,6 +137,7 @@ const SETTING_INDEX: Array<{ tab: Tab; label: TranslationKey; hint?: Translation
   { tab: "modules", label: "modules.title", hint: "modules.desc" },
   { tab: "widgets", label: "settings.pomodoroMinutes" },
   { tab: "accounts", label: "settings.localCli", hint: "settings.localCliHint" },
+  { tab: "calendar", label: "sgu.settings", hint: "sgu.connect" },
   { tab: "integrations", label: "settings.leetcodeUser" },
   { tab: "integrations", label: "settings.githubUser", hint: "settings.githubUserHint" },
   { tab: "integrations", label: "settings.xHandle" },
@@ -199,8 +200,6 @@ function Section(props: { title: string; description?: string; children: ReactNo
 function Bento({ children }: { children: ReactNode }) {
   return <div className="grid grid-cols-2 gap-3">{children}</div>;
 }
-
-const SUPPORT_URL = "https://ko-fi.com/ayoubyone";
 
 function Row(props: { label: string; hint?: string; children: ReactNode }) {
   return (
@@ -453,13 +452,6 @@ function GeneralTab({ s }: { s: Settings }) {
             ))}
           </select>
         </div>
-      </Section>
-      <Section title={t("settings.support")}>
-        <Row label={t("settings.supportLabel")} hint={t("settings.supportHint")}>
-          <button className="lgs-violet lb-focus flex items-center gap-1 rounded-full border-none px-3 py-1 text-[12px] font-semibold" onClick={() => void ipc.openTarget(SUPPORT_URL)}>
-            <Coffee size={12} /> Ko-fi
-          </button>
-        </Row>
       </Section>
     </Bento>
   );
@@ -844,7 +836,7 @@ function RecipeStrip({ layout }: { layout: Recipe["layout"] }) {
   );
 }
 
-/** Settings › Modules: recipes (starter presets, import / export `.winglass-recipe.json`) and the module list
+/** Settings › Modules: recipes (starter presets, import / export `.glassui-recipe.json`) and the module list
  *  (switch a widget module off: it leaves the dock and the picker, its place in the layout is kept). */
 function ModulesTab({ s }: { s: Settings }) {
   const i18n = useI18n();
@@ -1259,6 +1251,9 @@ function CalendarTab() {
       </div>
       {error && <div className="text-[11px]" style={{ color: "var(--lb-red)" }}>{error}</div>}
     </Section>
+    <Section title={t("sgu.settings")} description={t("sgu.description")}>
+      <AcademicSettings />
+    </Section>
     </Bento>
   );
 }
@@ -1619,7 +1614,7 @@ export function SettingsModal() {
         >
           <div data-tauri-drag-region className="flex items-center gap-2 px-1 pt-0.5">
             <img src="/favicon.svg" alt="" width={26} height={26} className="rounded-[7px]" draggable={false} />
-            <span data-tauri-drag-region className="text-[15px] font-bold tracking-tight">WinGlass</span>
+            <span data-tauri-drag-region className="text-[15px] font-bold tracking-tight">GlassUI</span>
             {version && (
               <span className="rounded-full px-1.5 py-[1px] text-[10px] font-semibold tabular-nums lb-muted" style={{ background: "var(--g-hair)" }}>
                 v{version}

@@ -1,4 +1,4 @@
-// Recipes (`.winglass-recipe.json`): a dock layout + appearance settings in one shareable file.
+// Recipes (`.glassui-recipe.json`): a dock layout + appearance settings in one shareable file.
 // Imported files are untrusted: only whitelisted settings with the right type and range are taken,
 // unknown widgets / spans are dropped, and nothing else in the file (accounts, paths, secrets) is read.
 // Pure module (no React, no IPC) so the self-check can run it: node scripts/check-recipes.mjs

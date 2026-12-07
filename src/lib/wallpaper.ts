@@ -1,11 +1,19 @@
 import type { WallpaperLighting, WallpaperPreset, WallpaperScene, WallpaperSeason, WallpaperSettings, WallpaperVariant } from "../types/winglass";
 import { defaultWallpaperVariant, isWallpaperVariant, wallpaperStyles } from "./wallpaperStyles";
 
-export const WALLPAPER_SCENES: WallpaperScene[] = ["lakeside", "arcane", "long-night", "torii", "samurai"];
+export const WALLPAPER_SCENES: WallpaperScene[] = ["lakeside", "arcane", "long-night", "torii", "samurai", "cherry-falls", "moon-meadow"];
 export const WALLPAPER_LIGHTING: WallpaperLighting[] = ["original", "day", "dusk", "night"];
 export const WALLPAPER_SEASONS: WallpaperSeason[] = ["spring", "summer", "autumn", "winter", "night"];
 export const MAX_WALLPAPER_PRESETS = 24;
 export const MAX_WALLPAPER_FILE_BYTES = 32 * 1024;
+export const WALLPAPER_FILE_SUFFIX = ".glassui-wallpaper.json";
+export const WALLPAPER_FILE_SUFFIXES = [WALLPAPER_FILE_SUFFIX, ".winglass-wallpaper.json"];
+
+export function isWallpaperFileName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return WALLPAPER_FILE_SUFFIXES.some((suffix) => lower.endsWith(suffix));
+}
+
 export const DEFAULT_WALLPAPER_PRESET: WallpaperPreset = {
   id: "lakeside-summer", name: "", scene: "lakeside", variant: "original", lighting: "original", brightness: 1,
   season: "summer", speed: 0.7, density: 1, glow: 0.65,

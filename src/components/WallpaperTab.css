@@ -52,7 +52,7 @@
 .wp-panel-heading h3 > svg { flex-shrink: 0; color: var(--lb-muted); }
 .wp-subtle { font-size: 10px; color: var(--lb-muted); line-height: 1.5; }
 .wp-count { font-variant-numeric: tabular-nums; }
-.wp-seasons { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 9px; }
+.wp-seasons { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px; }
 .wp-preset { min-width: 0; padding: 0; border: 1px solid var(--g-hair); border-radius: 11px; overflow: hidden; background: var(--lb-card); color: var(--lb-text); text-align: start; transition: border-color 160ms ease, box-shadow 160ms ease; }
 .wp-preset[aria-pressed="true"], .wp-saved-preset[aria-pressed="true"] { border-color: var(--set-accent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--set-accent) 35%, transparent); }
 .wp-preset:hover:not(:disabled), .wp-saved-preset:hover:not(:disabled) { background: var(--lb-card-hover); }

@@ -30,7 +30,7 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
 try {
   await test("import is lazy and scene paths are allowlisted", () => {
     assert.equal(videos.length, 0);
-    for (const scene of ["lakeside", "__proto__", "constructor", "../arcane", "https://example.invalid/x", ""]) {
+    for (const scene of ["lakeside", "cherry-falls", "moon-meadow", "__proto__", "constructor", "../arcane", "https://example.invalid/x", ""]) {
       assert.throws(() => createAsciiClip(scene), /Unknown/);
     }
     assert.equal(videos.length, 0);
@@ -93,9 +93,10 @@ try {
       assert.throws(() => clip.check(), /playback/); clip.dispose();
     }
   });
-  await test("bundled H.264 clips preserve full source durations and color precision", async () => {
+  await test("bundled H.264 clips have the expected durations and color format", async () => {
     let totalBytes = 0;
-    for (const [scene, duration] of Object.entries({ arcane: 12.03, "long-night": 29.9, torii: 13.37, samurai: 13.93 })) {
+    const durations = { arcane: 12.03, "long-night": 29.9, torii: 13.37, samurai: 13.93 };
+    for (const [scene, duration] of Object.entries(durations)) {
       const path = fileURLToPath(new URL(`../public/wallpapers/${scene}.mp4`, import.meta.url));
       const bytes = (await stat(path)).size; totalBytes += bytes;
       const metadata = JSON.parse(execFileSync(process.env.FFPROBE || "ffprobe", [
@@ -105,7 +106,7 @@ try {
       const video = metadata.streams[0];
       assert.equal(video.codec_name, "h264"); assert.equal(video.codec_type, "video"); assert.equal(video.pix_fmt, "yuv420p");
       assert.equal(video.width, 960); assert.equal(video.height, 540); assert.equal(video.r_frame_rate, "30/1");
-      assert.ok(Math.abs(Number(metadata.format.duration) - duration) < 0.08, `${scene}: full duration`);
+      assert.ok(Math.abs(Number(metadata.format.duration) - duration) < 0.08, `${scene}: unexpected duration`);
       assert.ok(bytes < 6 * 1024 * 1024);
     }
     assert.ok(totalBytes < 16 * 1024 * 1024);

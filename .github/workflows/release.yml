@@ -38,7 +38,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: ${{ github.ref_name }}
-          releaseName: WinGlass ${{ github.ref_name }}
+          releaseName: GlassUI ${{ github.ref_name }}
           releaseDraft: false
           includeUpdaterJson: false
           args: --bundles nsis

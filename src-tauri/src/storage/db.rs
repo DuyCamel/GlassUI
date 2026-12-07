@@ -1,6 +1,6 @@
 //! Local-first SQLite store at `%APPDATA%\winglass\winglass.db`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -90,7 +90,11 @@ impl Db {
     pub fn open() -> rusqlite::Result<Db> {
         let dir = data_dir();
         let _ = std::fs::create_dir_all(&dir);
-        let conn = Connection::open(dir.join("winglass.db"))?;
+        Self::open_file(&dir.join("winglass.db"))
+    }
+
+    pub(crate) fn open_file(path: &Path) -> rusqlite::Result<Db> {
+        let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
         Ok(Db { conn: Mutex::new(conn) })
     }

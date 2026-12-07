@@ -931,10 +931,10 @@ mod tests {
             assert!(!is_shell_owned(&t.exe.to_ascii_lowercase()));
             assert!(!t.name.is_empty(), "{}", t.exe);
         }
-        // The dev / release binary is winglass.exe, the bundled app WinGlass.exe.
-        let is_app = |p: &str| p.ends_with("\\winglass.exe") || p.ends_with("\\winglass.exe");
+        // Cargo emits winglass.exe; the Tauri build renames it to GlassUI.exe.
+        let is_app = |p: &str| p.ends_with("\\winglass.exe") || p.ends_with("\\glassui.exe");
         if procs.iter().any(|p| is_app(p)) {
-            assert!(icons.iter().any(|t| is_app(&t.exe.to_ascii_lowercase())), "a running WinGlass must list itself");
+            assert!(icons.iter().any(|t| is_app(&t.exe.to_ascii_lowercase())), "a running GlassUI must list itself");
         }
         assert!(act("no-such-id", Action::Open).is_err());
     }

@@ -30,7 +30,7 @@ use super::sentinel::SentinelEvent;
 
 const LABEL_PREFIX: &str = "wallpaper-";
 // Documented by Explorer's desktop implementation, not a registry setting. Bounded send: a hung
-// Explorer must never hang WinGlass. Unsupported shells simply fail closed to the static wallpaper.
+// Explorer must never hang GlassUI. Unsupported shells simply fail closed to the static wallpaper.
 const SPAWN_WORKERW: u32 = 0x052c;
 const MAX_DISPLAYS: usize = 64;
 const MAX_PARENT_DEPTH: usize = 16;
@@ -273,7 +273,7 @@ pub async fn apply(app: &AppHandle) -> Result<(), ApplyError> {
     let Some((id, existing)) = selection else { return Ok(()); };
     let window = if let Some(window) = existing { window } else {
         let mut builder = WebviewWindowBuilder::new(app, id.label(), WebviewUrl::App("index.html?window=wallpaper".into()))
-            .title("WinGlass Wallpaper")
+            .title("GlassUI Wallpaper")
             .inner_size(640.0, 360.0)
             .decorations(false)
             .transparent(false)

@@ -93,7 +93,7 @@ pub fn start(app: AppHandle) {
                     if let Some(exe) = process_image_path(pid) {
                         let label = app_label(&exe);
                         let lower = label.to_ascii_lowercase();
-                        // Our own windows never count, whatever the executable is called (winglass.exe / WinGlass.exe).
+                        // Our own windows never count, whatever the executable is called (winglass.exe / GlassUI.exe).
                         if lower != "lockapp" && pid != std::process::id() {
                             let mut domain = String::new();
                             if BROWSERS.contains(&lower.as_str()) {

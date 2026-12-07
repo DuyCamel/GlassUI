@@ -215,7 +215,7 @@ pub async fn close_window(app: AppHandle, label: String) -> Result<(), String> {
     window_manager::close_modal(&app, &label)
 }
 
-/// Show a WinGlass toast; the toast window is created on demand (see `window_manager::push_toast`).
+/// Show a GlassUI toast; the toast window is created on demand (see `window_manager::push_toast`).
 /// Async on purpose: a sync command runs on the main thread, and building the window there (inside
 /// the IPC handler) deadlocks WebView2.
 #[tauri::command]
@@ -323,7 +323,7 @@ fn save_pins(state: &AppState, pins: Vec<apps_enum::Pin>) -> Result<(), String> 
     Ok(())
 }
 
-/// Appends to the WinGlass pin list (dock order = list order); no-op if already pinned.
+/// Appends to the GlassUI pin list (dock order = list order); no-op if already pinned.
 #[tauri::command]
 pub async fn pin_app(state: State<'_, AppState>, target: String, name: String, icon_key: String, browser_profile: Option<apps_enum::BrowserProfile>) -> Result<(), String> {
     let pin = blocking(move || {
@@ -469,6 +469,11 @@ pub fn open_target(target: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn search_installed_apps(query: String) -> Result<Vec<AppHit>, String> {
     blocking(move || Ok(app_search::search(&query))).await
+}
+
+#[tauri::command]
+pub async fn list_installed_apps() -> Result<Vec<AppHit>, String> {
+    blocking(|| Ok(app_search::installed_apps())).await
 }
 
 /// Launcher: a typed local path (« C:Projects », « %APPDATA% », « ~Documents ») and its completions.
@@ -659,6 +664,12 @@ pub async fn open_winx_item(id: String) -> Result<(), String> {
         "settings" => ("open", "ms-settings:", None, SW_SHOWNORMAL),
         "explorer" => ("open", "explorer.exe", None, SW_SHOWNORMAL),
         "search" => return win_combo(0x53), // Win+S: ms-search: is not a registered protocol
+        "quick-settings" => return win_combo(0x41),
+        "cast" => return win_combo(0x4B),
+        "notifications" => return win_combo(0x4E),
+        "project" => return win_combo(0x50),
+        "accessibility" => return win_combo(0x55),
+        "task-view" => return win_combo(0x09),
         "run" => ("open", "rundll32.exe", Some("shell32.dll,#61"), SW_SHOWNORMAL),
         "signout" => ("open", "shutdown.exe", Some("/l"), SW_HIDE),
         // "Show desktop" shell object: toggles like Win+D.
@@ -812,7 +823,7 @@ pub async fn add_local_event(app: AppHandle, title: String, start: String, end: 
             "allDay": false,
             "location": null,
             "url": null,
-            "calendar": "WinGlass",
+            "calendar": "GlassUI",
         }));
         // Past events are pruned so the list stays small.
         let cutoff = chrono::Utc::now() - chrono::Duration::days(30);
@@ -1383,7 +1394,7 @@ pub fn shelf_copy(state: State<'_, AppState>, path: Option<String>) -> Result<()
 }
 
 // ---------------------------------------------------------------------------------------------
-// Recipes (.winglass-recipe.json)
+// Recipes (.glassui-recipe.json)
 // ---------------------------------------------------------------------------------------------
 
 /// "My Setup!" -> "My Setup" (letters, digits, space, - and _ only; at most 60 characters).
@@ -1406,7 +1417,7 @@ pub async fn export_recipe(name: String, recipe: Value) -> Result<String, String
         }
         let dir = crate::storage::db::data_dir().join("recipes");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let path = dir.join(format!("{}.winglass-recipe.json", recipe_file_name(&name)));
+        let path = dir.join(format!("{}.glassui-recipe.json", recipe_file_name(&name)));
         std::fs::write(&path, text).map_err(|e| e.to_string())?;
         let shown = path.to_string_lossy().to_string();
         let _ = apps_enum::shell_open("explorer.exe", Some(&format!("/select,\"{shown}\"")));

@@ -53,7 +53,7 @@ static CACHE: Lazy<Mutex<HashMap<String, ProviderResult>>> = Lazy::new(|| Mutex:
 pub(crate) static CLIENT: Lazy<Client> = Lazy::new(|| {
     Client::builder()
         .timeout(Duration::from_secs(20))
-        .user_agent(concat!("WinGlass/", env!("CARGO_PKG_VERSION"), " (Windows)"))
+        .user_agent(concat!("GlassUI/", env!("CARGO_PKG_VERSION"), " (Windows)"))
         .build()
         .expect("build HTTP client")
 });
@@ -1007,7 +1007,13 @@ const LOCAL_EVENTS_KEY: &str = "calendar_local_events";
 
 /// Events added from the calendar flyout's quick-add bar (kept in SQLite, merged into every feed).
 pub fn local_events(db: &crate::storage::db::Db) -> Vec<Value> {
-    db.kv_get(LOCAL_EVENTS_KEY).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    let mut events: Vec<Value> = db.kv_get(LOCAL_EVENTS_KEY).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    for event in &mut events {
+        if event.get("calendar").and_then(Value::as_str) == Some("WinGlass") {
+            event["calendar"] = json!("GlassUI");
+        }
+    }
+    events
 }
 
 pub fn save_local_events(db: &crate::storage::db::Db, events: &[Value]) -> R<()> {

@@ -80,7 +80,7 @@ fn tray_menu(app: &AppHandle, lang: Lang) -> tauri::Result<Menu<tauri::Wry>> {
 
 fn build_tray(app: &AppHandle, lang: Lang) -> tauri::Result<()> {
     let menu = tray_menu(app, lang)?;
-    let mut builder = TrayIconBuilder::with_id(TRAY_ID).tooltip("WinGlass").menu(&menu);
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID).tooltip("GlassUI").menu(&menu);
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
@@ -149,7 +149,7 @@ pub fn run() {
     let db = Db::open().expect(r"open %APPDATA%\winglass\winglass.db");
     let settings = Settings::load(&db);
     // Autostart follows the setting (on for a fresh install) and is re-pointed at this exe on every
-    // start, so a moved or renamed copy (winglass.exe -> WinGlass.exe) keeps launching with Windows.
+    // start, so a moved or renamed copy (winglass.exe -> GlassUI.exe) keeps launching with Windows.
     // Builds run from cargo's `target\` (dev, e2e) never register implicitly; the Settings toggle still does.
     let build_output = std::env::current_exe().map(|p| p.components().any(|c| c.as_os_str().eq_ignore_ascii_case("target") || c.as_os_str().eq_ignore_ascii_case("debug"))).unwrap_or(true);
     if settings.launch_at_login && !build_output {
@@ -205,6 +205,7 @@ pub fn run() {
             commands::set_dock_icon_rects,
             commands::open_target,
             commands::search_installed_apps,
+            commands::list_installed_apps,
             commands::audio_state,
             commands::audio_set_volume,
             commands::audio_step,
@@ -244,6 +245,14 @@ pub fn run() {
             commands::search_mawaqit_mosques,
             commands::fetch_mawaqit_timings,
             commands::notify_native,
+            providers::academic::academic_status,
+            providers::academic::login_academic,
+            providers::academic::logout_academic,
+            providers::academic::refresh_academic,
+            providers::academic::academic_registration,
+            providers::academic::academic_chat_agents,
+            providers::academic::academic_chat_status,
+            providers::academic::academic_chat,
             commands::add_local_event,
             commands::delete_local_event,
             commands::get_layout,
@@ -412,6 +421,7 @@ pub fn run() {
             win32::screen_time::start(handle.clone());
             win32::telemetry::start(handle.clone());
             providers::api_poller::start(handle.clone());
+            providers::academic::start(handle.clone());
             build_tray(&handle, Lang::parse(&settings.language))?;
             Ok(())
         })

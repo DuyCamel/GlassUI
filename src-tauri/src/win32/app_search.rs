@@ -562,6 +562,10 @@ pub fn search(query: &str) -> Vec<AppHit> {
     rank(&index(), query, MAX_RESULTS)
 }
 
+pub fn installed_apps() -> Vec<AppHit> {
+    index().iter().map(|entry| entry.hit.clone()).collect()
+}
+
 // ---------------------------------------------------------------------------------------------
 // Local paths typed in the search bar (« C:\Projects », « %APPDATA% », « ~\Documents »)
 // ---------------------------------------------------------------------------------------------
@@ -823,8 +827,8 @@ mod tests {
         assert!(!packaged.is_empty(), "AppsFolder exposes packaged apps");
         assert!(packaged.iter().all(|(name, id)| !name.is_empty() && !id.is_empty()));
         assert!(packaged.iter().any(|(_, id)| id.contains('!')), "Store apps are listed");
-        let index = build_index();
-        assert!(index.iter().any(|e| e.hit.kind == AppKind::Packaged && e.hit.path.starts_with(APPS_FOLDER_PREFIX)));
+        let directory = installed_apps();
+        assert!(directory.iter().any(|app| app.kind == AppKind::Packaged && app.path.starts_with(APPS_FOLDER_PREFIX)));
     }
 }
 

@@ -4,7 +4,7 @@
 // day's agenda on the right with a calendar filter and a quick-add bar.
 
 import { CalendarDays, ChevronLeft, ChevronRight, Filter, Plus, Trash2, X } from "lucide-react";
-import { useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Popover, WidgetCard, openSettings } from "../components/ui";
 import { useI18n } from "../i18n";
 import {
@@ -21,6 +21,8 @@ import { errorMessage, ipc } from "../lib/ipc";
 import { useNow, usePreview, useProvider } from "../lib/hooks";
 import type { CalendarData, CalendarEvent, WidgetProps } from "../types/winglass";
 import { isRtl } from "../lib/rtl";
+import { daysUntil, periodLabel, sguToday, upcomingClass, upcomingExams, useAcademic } from "../lib/academic";
+import { AcademicCalendar, AcademicCalendarNav, type CalendarView } from "./AcademicCalendar";
 
 /** The backend loads feeds for this many days ahead (providers/ical_parser.rs). */
 const LOADED_DAYS = 14;
@@ -64,7 +66,7 @@ function calendarColor(name: string | null): string {
   if (n.includes("icloud")) return "#FF453A";
   if (n.includes("outlook") || n.includes("office")) return "#0A84FF";
   if (n.includes("google") || n.includes("gmail")) return EVENT_BLUE;
-  if (n === "winglass") return "#30D158";
+  if (n === "glassui" || n === "winglass") return "#30D158";
   const palette = [EVENT_BLUE, ALL_DAY_PURPLE, "#14B8A6", "#F59E0B", "#EC4899"];
   let h = 0;
   for (const c of n) h = (h * 31 + c.charCodeAt(0)) >>> 0;
@@ -395,13 +397,43 @@ export function CalendarWidget({ span }: WidgetProps) {
   const nowMs = useNow(1000);
   const now = new Date(nowMs);
   const [open, setOpen] = useState(false);
+  const [viewMode, setViewMode] = useState<CalendarView>("month");
+  const academic = useAcademic(!preview);
+  const activeView = academic?.connected ? viewMode : "month";
   const ref = useRef<HTMLDivElement | null>(null);
+  const chatDraft = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (academic?.connected === false) chatDraft.current = undefined;
+  }, [academic?.connected]);
 
   const events = (view.data?.events ?? []).filter((e) => new Date(e.end).getTime() > nowMs);
   const next = events.find((e) => !e.allDay) ?? events[0];
 
+  const nextExam = upcomingExams(academic?.snapshot.exams, now)[0];
+  const nextClass = upcomingClass(academic?.snapshot.schedule?.items, now);
+  const today = sguToday(now);
+  const academicNext = nextExam?.date === today ? nextExam : nextClass ?? nextExam;
+  const isExam = academicNext && academicNext === nextExam;
+  const academicDetail = academicNext && (isExam
+    ? academicNext.date === today ? t("sgu.examToday") : t("sgu.examInDays", { count: daysUntil(academicNext.date, today) })
+    : [academicNext.time?.slice(0, 5) ?? periodLabel(academicNext, t), academicNext.room].filter(Boolean).join(" · ") || t("sgu.classToday"));
+
   let body;
-  if (!view.data) {
+  if (academicNext) {
+    body = (
+      <div className="min-w-0 flex-1 leading-tight">
+        <div className="truncate font-semibold">{academicNext.title}</div>
+        <div className="truncate font-semibold" style={{ fontSize: "var(--lb-small)", color: isExam ? "var(--lb-amber)" : EVENT_BLUE }}>{academicDetail}</div>
+      </div>
+    );
+  } else if (academic?.connected && !next) {
+    body = (
+      <div className="min-w-0 flex-1 leading-tight">
+        <div className="truncate font-semibold">{formatLongDate(now)}</div>
+        <div className="truncate lb-muted" style={{ fontSize: "var(--lb-small)" }}>{t(academic.syncing ? "sgu.syncing" : "sgu.settings")}</div>
+      </div>
+    );
+  } else if (!view.data) {
     body = (
       <div className="min-w-0 flex-1 leading-tight">
         <div className="truncate font-semibold">{formatLongDate(now)}</div>
@@ -444,16 +476,23 @@ export function CalendarWidget({ span }: WidgetProps) {
         cardRef={ref}
         padded={false}
         className="gap-2 ps-1 pe-2.5"
-        title={next ? `${t("calendar.nextEvent")} · ${next.title}` : undefined}
+        title={academicNext?.title ?? (next ? `${t("calendar.nextEvent")} · ${next.title}` : undefined)}
         onClick={() => {
-          if (!preview) setOpen((o) => !o);
+          if (preview) return;
+          if (!open && (viewMode !== "chat" || !academic?.connected)) {
+            setViewMode(academic?.connected ? "today" : "month");
+          }
+          setOpen(!open);
         }}
       >
         <DayBadge now={now} />
         {body}
       </WidgetCard>
       <Popover anchor={ref} open={open} onClose={() => setOpen(false)} width={640} testId="calendar-popover">
-        <MonthCalendar events={view.data?.events ?? []} configured={Boolean(view.data)} now={now} onClose={() => setOpen(false)} />
+        {!preview && <AcademicCalendarNav view={activeView} select={setViewMode} status={academic} close={() => setOpen(false)} />}
+        {activeView !== "month" && academic
+          ? <AcademicCalendar view={activeView} status={academic} now={now} chatDraft={chatDraft} />
+          : <MonthCalendar events={view.data?.events ?? []} configured={Boolean(view.data)} now={now} onClose={() => setOpen(false)} />}
       </Popover>
     </>
   );

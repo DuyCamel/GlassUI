@@ -60,6 +60,21 @@ async function evaluate(expression) {
 const state = () => evaluate("window.__wallpaperProbe.snapshot()");
 const mock = (expression) => evaluate(`(() => { const m = window.__wallpaperMock; ${expression} })()`);
 const reactTurn = () => evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+const colorsAt = (points) => evaluate(`(() => {
+  const landscape = document.querySelectorAll("canvas")[1];
+  const sample = document.createElement("canvas");
+  sample.width = sample.height = 16;
+  const context = sample.getContext("2d", { willReadFrequently: true });
+  return ${JSON.stringify(points)}.map(([x, y]) => {
+    context.drawImage(landscape, Math.round(x * landscape.width) - 8, Math.round(y * landscape.height) - 8, 16, 16, 0, 0, 16, 16);
+    const { data } = context.getImageData(0, 0, 16, 16);
+    const sums = [0, 0, 0];
+    for (let pixel = 0; pixel < data.length; pixel += 4) {
+      for (let channel = 0; channel < 3; channel++) sums[channel] += data[pixel + channel];
+    }
+    return sums.map((total) => total / 256);
+  });
+})()`);
 async function screenshot(name) {
   const { data } = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
   const path = join(output, `${name}.png`);
@@ -377,7 +392,7 @@ try {
     } else if (message.method === "Runtime.exceptionThrown") browserErrors.push(message.params.exceptionDetails);
     else if (message.method === "Runtime.consoleAPICalled" && message.params.type === "error") browserErrors.push(message.params);
     else if (message.method === "Log.entryAdded" && message.params.entry.level === "error") browserErrors.push(message.params.entry);
-    else if (message.method === "Network.responseReceived" && /\/wallpapers\/[^/?]+\.mp4(?:\?|$)/.test(message.params.response.url)) {
+    else if (message.method === "Network.responseReceived" && /\/wallpapers\/[^/?]+(?:\.mp4|-art\.webp)(?:\?|$)/.test(message.params.response.url)) {
       const { url: mediaUrl, status, mimeType } = message.params.response;
       mediaResponses.push({ url: mediaUrl, status, mimeType });
     }
@@ -477,7 +492,10 @@ try {
     await freeze("settings final pause");
   });
 
-  const variants = { arcane: "obsidian-gold", "long-night": "honey-linen", samurai: "glacier-steel", lakeside: "original", torii: "vermilion-jade" };
+  const variants = {
+    arcane: "obsidian-gold", "long-night": "honey-linen", samurai: "glacier-steel", lakeside: "original",
+    "cherry-falls": "rose-cascade", "moon-meadow": "cobalt-moon", torii: "vermilion-jade",
+  };
   for (const [scene, variant] of Object.entries(variants)) {
     await check(`${scene}: scene change while paused paints both monitors once; independent resume and freeze`, async () => {
       await setPaused([true, true]);
@@ -486,7 +504,7 @@ try {
       await until(`${scene} real initial frames`, async () => {
         const sample = await state();
         if (sample.canvases.length !== 2 || sample.canvases.some((canvas, index) => canvas.draws <= before.canvases[index].draws)) return false;
-        if (scene === "lakeside") return sample.videos.length === 0;
+        if (scene === "lakeside" || scene === "cherry-falls" || scene === "moon-meadow") return sample.videos.length === 0;
         return sample.videos.length === 2 && sample.canvases.every((_, index) => {
           const media = canvasVideo(sample, index);
           return media.length === 1 && media[0].src === `/wallpapers/${scene}.mp4` && media[0].readyState >= 2;
@@ -494,12 +512,21 @@ try {
       });
       const paused = await freeze(`${scene} remains paused after initial readiness`);
       assert.deepEqual(paused.canvases.map((canvas) => [canvas.width, canvas.height]), [[360, 640], [960, 540]]);
+      if (scene === "cherry-falls") {
+        const [blossom, water, cliff] = await colorsAt([[0.24, 0.22], [0.60, 0.40], [0.85, 0.41]]);
+        assert.ok(blossom[0] - blossom[1] > 24 && water[1] - water[0] > 36, "pink blossoms and teal water retain distinct hues");
+        assert.ok(cliff[1] + 35 < Math.min(blossom[1], water[1]), "the cliff stays behind both subjects");
+      } else if (scene === "moon-meadow") {
+        const [moon, flower, grass, sky] = await colorsAt([[0.62, 0.26], [0.505, 0.75], [0.54, 0.825], [0.70, 0.17]]);
+        assert.ok(moon[2] - sky[2] > 80, "moon silhouette stands out against the sky");
+        assert.ok(flower[0] - flower[2] > 12 && grass[1] - grass[0] > 5 && flower[0] - grass[0] > 50, "warm blooms stand out against the green grass");
+      }
       const moving = scene === "lakeside" || scene === "long-night" ? 0 : 1;
       await setPaused(moving === 0 ? [false, true] : [true, false]);
       await progress(`${scene} resumes real animation`, moving, paused);
       await freeze(`${scene} peer never wakes`, [1 - moving], 250);
       await setPaused([true, true]); await freeze(`${scene} freezes again`);
-      if (scene === "lakeside") await screenshot("paused-lakeside-portrait");
+      if (scene === "lakeside" || scene === "cherry-falls" || scene === "moon-meadow") await screenshot(`paused-${scene}-portrait`);
     });
   }
 
@@ -575,10 +602,14 @@ try {
     await setPaused([true, true]); await freeze("final both paused"); await screenshot("final-paused-wallpaper");
   });
 
-  await check("all real video assets loaded; no media, JavaScript, console or wallpaper failures", async () => {
+  await check("all source assets loaded; no media, JavaScript, console or wallpaper failures", async () => {
     const sample = await state();
     for (const scene of ["arcane", "long-night", "torii", "samurai"]) {
       assert.ok(mediaResponses.some((response) => new URL(response.url).pathname === `/wallpapers/${scene}.mp4` && [200, 206].includes(response.status)), `${scene}: actual MP4 response observed`);
+    }
+    for (const scene of ["cherry-falls", "moon-meadow"]) {
+      assert.ok(mediaResponses.some((response) => new URL(response.url).pathname === `/wallpapers/${scene}-art.webp` && response.mimeType === "image/webp" && response.status === 200));
+      assert.ok(!mediaResponses.some((response) => new URL(response.url).pathname === `/wallpapers/${scene}.mp4`));
     }
     assert.deepEqual(sample.failedCalls, []);
     assert.deepEqual(sample.videos.flatMap((video) => video.errors), []);

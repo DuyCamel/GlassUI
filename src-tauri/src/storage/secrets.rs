@@ -1,5 +1,5 @@
 //! Secret store: values are DPAPI-encrypted, base64-encoded, and kept in the `secrets` table.
-//! Plaintext never leaves the Rust process (the frontend only learns which names are set).
+//! The frontend only receives the names of secrets it manages.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -37,6 +37,10 @@ pub fn set(db: &Db, name: &str, value: &str) -> Result<(), String> {
     if !KNOWN_SECRETS.contains(&name) {
         return Err(format!("unknown secret '{name}'"));
     }
+    store(db, name, value)
+}
+
+pub(crate) fn store(db: &Db, name: &str, value: &str) -> Result<(), String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return db.delete_secret(name).map_err(|e| e.to_string());
@@ -53,5 +57,9 @@ pub fn get(db: &Db, name: &str) -> Option<String> {
 }
 
 pub fn names(db: &Db) -> Vec<String> {
-    db.secret_names().unwrap_or_default()
+    db.secret_names()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|name| KNOWN_SECRETS.contains(&name.as_str()))
+        .collect()
 }

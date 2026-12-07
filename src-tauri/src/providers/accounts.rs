@@ -12,7 +12,7 @@
 //!
 //! Tokens stay in their files (owned by the CLIs) and in this process; only metrics leave it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use chrono::Utc;
@@ -216,12 +216,48 @@ fn which(names: &[&str]) -> Option<PathBuf> {
 }
 
 fn find_cli(provider: &str) -> Option<PathBuf> {
+    find_cli_using(provider, which, home().as_deref())
+}
+
+fn find_cli_using(
+    provider: &str,
+    locate: impl Fn(&[&str]) -> Option<PathBuf>,
+    profile: Option<&Path>,
+) -> Option<PathBuf> {
     match provider {
-        "claude" => which(&["claude.exe", "claude.cmd"]),
-        "chatgpt" => which(&["codex.exe", "codex.cmd"]),
-        "gemini" => which(&["gemini.exe", "gemini.cmd"]),
+        "claude" => locate(&["claude.exe", "claude.cmd"]),
+        "chatgpt" => locate(&["codex.exe", "codex.cmd"]).or_else(|| vscode_codex(profile?)),
+        "gemini" => locate(&["gemini.exe", "gemini.cmd"]),
         _ => None,
     }
+}
+
+fn vscode_codex(profile: &Path) -> Option<PathBuf> {
+    let target = format!("windows-{}", std::env::consts::ARCH);
+    std::fs::read_dir(profile.join(".vscode/extensions"))
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let version = name.to_str()?.strip_prefix("openai.chatgpt-")?.split('-').next()?;
+            let version = version
+                .split('.')
+                .map(str::parse::<u32>)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            let cli = entry.path().join("bin").join(&target).join("codex.exe");
+            cli.is_file().then_some((version, cli))
+        })
+        .max_by(|(left, _), (right, _)| left.cmp(right))
+        .map(|(_, cli)| cli)
+}
+
+pub(super) fn connected_cli(app: &AppHandle, provider: &str) -> Option<PathBuf> {
+    if !app.state::<AppState>().settings.read().providers.use_local_cli_credentials {
+        return None;
+    }
+    let credentials = read_json(&credentials_path(provider)?)?;
+    cli_signed_in(provider, &credentials).then(|| find_cli(provider)).flatten()
 }
 
 /// Command line run in the login console: the installed CLI, or its official npm package via npx.
@@ -256,9 +292,9 @@ pub fn start_login(app: &AppHandle, provider: &str) -> Result<(), String> {
     let command = login_command(provider, find_cli(provider).as_ref(), has_npx)
         .ok_or("CLI introuvable : installez Node.js (npx) ou la CLI officielle du fournisseur")?;
     let title = match provider {
-        "claude" => "WinGlass - Claude",
-        "chatgpt" => "WinGlass - ChatGPT",
-        _ => "WinGlass - Gemini",
+        "claude" => "GlassUI - Claude",
+        "chatgpt" => "GlassUI - ChatGPT",
+        _ => "GlassUI - Gemini",
     };
     apps_enum::shell_open("cmd.exe", Some(&format!("/k title {title} & {command}")))?;
 
@@ -370,5 +406,29 @@ mod tests {
         assert_eq!(login_command("gemini", None, true).unwrap(), "npx -y @google/gemini-cli");
         assert!(login_command("chatgpt", None, false).is_none());
         assert!(login_command("stripe", None, true).is_none());
+    }
+
+    #[test]
+    fn chatgpt_is_available_when_only_vscode_supplies_the_cli() {
+        let profile = std::env::temp_dir().join(format!("winglass-vscode-codex-{}", std::process::id()));
+        let make_cli = |version| {
+            let bin = profile
+                .join(".vscode/extensions")
+                .join(format!("openai.chatgpt-{version}-win32-x64"))
+                .join("bin")
+                .join(format!("windows-{}", std::env::consts::ARCH));
+            std::fs::create_dir_all(&bin).unwrap();
+            let cli = bin.join("codex.exe");
+            std::fs::write(&cli, []).unwrap();
+            cli
+        };
+        let old = make_cli("26.51201.9000");
+        let cli = make_cli("26.51201.41126");
+
+        let found = find_cli_using("chatgpt", |_| None, Some(&profile));
+        let installed = find_cli_using("chatgpt", |_| Some(old.clone()), Some(&profile));
+        std::fs::remove_dir_all(&profile).unwrap();
+        assert_eq!(found, Some(cli));
+        assert_eq!(installed, Some(old));
     }
 }

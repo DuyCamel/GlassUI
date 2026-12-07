@@ -1,4 +1,4 @@
-// End-to-end verification of a winglass release build, driven through the WebView2 DevTools
+// End-to-end verification of a GlassUI release build, driven through the WebView2 DevTools
 // protocol. Needs a binary built with a debugging port (wry ignores
 // WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS), i.e. with a TAURI_CONFIG overlay that appends
 // `--remote-debugging-port=9333 --remote-allow-origins=*` to both windows' additionalBrowserArgs:
@@ -14,7 +14,7 @@
 import { spawn, execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { styleText } from "node:util"; // drops colour when piped or under NO_COLOR
 
@@ -246,8 +246,11 @@ try {
   if (!existsSync(exe)) throw new Error(`missing ${exe}`);
   // A second instance exits immediately (single-instance mutex) and the checks would silently
   // run against whatever is already on the debugging port.
-  if (/winglass.exe/i.test(execFileSync("tasklist", ["/FI", "IMAGENAME eq winglass.exe", "/NH"], { encoding: "utf8" }))) {
-    throw new Error("winglass.exe is already running — quit it before verifying");
+  for (const name of new Set(["winglass.exe", "GlassUI.exe", basename(exe)])) {
+    const list = execFileSync("tasklist", ["/FI", `IMAGENAME eq ${name}`, "/FO", "CSV", "/NH"], { encoding: "utf8" });
+    if (list.toLowerCase().includes(`"${name.toLowerCase()}"`)) {
+      throw new Error(`${name} is already running — quit it before verifying`);
+    }
   }
 
   // ---------------------------------------------------------------- first launch
@@ -543,7 +546,7 @@ try {
 
   // ---------------------------------------------------------------- hidden-icons chevron + tray card (no tray strip in the bar)
   const tray = await dock.invoke("get_tray_icons");
-  check("get_tray_icons: running tray apps, never the shell, winglass listed as itself", Array.isArray(tray) && tray.every((t) => t.id && t.name && !/\\explorer\.exe$/i.test(t.exe)) && tray.some((t) => t.isSelf && /winglass\.exe$/i.test(t.exe)), JSON.stringify(tray.map((t) => `${t.name}${t.isSelf ? "*" : ""}`)));
+  check("get_tray_icons: running tray apps, never the shell, GlassUI listed as itself", Array.isArray(tray) && tray.every((t) => t.id && t.name && !/\\explorer\.exe$/i.test(t.exe)) && tray.some((t) => t.isSelf && basename(t.exe).toLowerCase() === basename(exe).toLowerCase()), JSON.stringify(tray.map((t) => `${t.name}${t.isSelf ? "*" : ""}`)));
   const chevron = await waitFor(() => dock.eval(`(() => {
     const c = document.querySelector('.lb-pill [data-testid="tray-chevron"]');
     if (!c) return null;
@@ -572,7 +575,7 @@ try {
   // Right click on winglass's own icon: winglass's glass menu, never the Windows tray.
   await dock.eval(`document.querySelector('[data-testid="tray-grid"] [data-self]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }))`);
   const trayMenu = await waitFor(() => dock.eval(`(() => { const m = document.querySelector('[data-testid="tray-menu"]'); return m ? { header: m.querySelector('[data-testid="tray-menu-header"]').innerText.trim(), items: [...m.querySelectorAll('[role="menuitem"]')].map((i) => i.innerText.trim()), cardClosed: !document.querySelector('[data-testid="tray-card"]') } : null; })()`), 3000);
-  check("right click: winglass menu with the app's name + Ouvrir / Paramètres / Quitter", trayMenu && trayMenu.header === "WinGlass" && JSON.stringify(trayMenu.items) === JSON.stringify(["Ouvrir", "Paramètres", "Quitter"]), JSON.stringify(trayMenu));
+  check("right click: GlassUI menu with the app's name + Ouvrir / Paramètres / Quitter", trayMenu && trayMenu.header === "GlassUI" && JSON.stringify(trayMenu.items) === JSON.stringify(["Ouvrir", "Paramètres", "Quitter"]), JSON.stringify(trayMenu));
   const shellAfterMenu = taskbar();
   check("right click never shows Shell_TrayWnd or an overflow window", shellAfterMenu.visible === shellBefore.visible && shellAfterMenu.overflow === false, JSON.stringify({ before: shellBefore, after: shellAfterMenu }));
   await dock.eval(`document.querySelector('[data-testid="tray-menu-settings"]').click()`);

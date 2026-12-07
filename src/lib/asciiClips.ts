@@ -1,6 +1,6 @@
 import type { WallpaperScene } from "../types/winglass";
 
-type ClipScene = Exclude<WallpaperScene, "lakeside">;
+type ClipScene = Extract<WallpaperScene, "arcane" | "long-night" | "torii" | "samurai">;
 const CLIP_PATHS: Record<ClipScene, string> = {
   arcane: "/wallpapers/arcane.mp4",
   "long-night": "/wallpapers/long-night.mp4",
